@@ -30,8 +30,8 @@ dotnet build ReactionTimer.sln -c Release "-p:DungeonHelperDir=$DH_SDK_DIR" "-p:
 python3 ci/check_build_output.py src/bin/Release/net8.0-windows Release --target dh4
 python3 ci/check_build_output.py src-dh5/bin/x64/Release/net10.0 Release --target dh5
 dotnet run --project tests/ReactionTimer.Tests.csproj -c Release --no-build
-python3 ci/sign_dh5.py --version 1.0.0 --allow-unsigned
-dotnet run --project tests/Dh5Smoke/Dh5Smoke.csproj -c Release --no-build -- dist/ReactionTimer-1.0.0-dh5-plugin.zip "$DH5_SDK_DIR"
+python3 ci/sign_dh5.py --version 1.2.0 --allow-unsigned
+dotnet run --project tests/Dh5Smoke/Dh5Smoke.csproj -c Release --no-build -- dist/ReactionTimer-1.2.0-dh5-plugin.zip "$DH5_SDK_DIR"
 python3 -m unittest discover -s ci -p 'test_*.py' -v
 ```
 

@@ -73,7 +73,7 @@ internal sealed class TimerEngine : IDisposable
 
     public TimerEngine(IDdoGameDataProvider data, string folder)
     {
-        _data = data; GameWindow = data.GetGameWindowHandle(); _store = new SettingsStore(folder);
+        _data = data; GameWindow = data.GetGameWindowHandle(); _store = new SettingsStore(folder, Log);
         try { _settings = _store.Load(); }
         catch (Exception e) { _settings = new(); Log("Settings could not be loaded; defaults in use: " + e.Message); }
         _state.SetTownState(false, _settings.SuppressAlertsInTown);

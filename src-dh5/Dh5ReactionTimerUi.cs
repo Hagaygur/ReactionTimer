@@ -10,9 +10,11 @@ namespace VoK.ReactionTimer;
 internal sealed class Dh5ReactionTimerUi
 {
     private const string ControlWindowTitle = "Alch Reaction Timer###" + Dh5Plugin.PluginGuid;
-    private static readonly Vector2 DefaultControlWindowSize = new(560f, 470f);
+    private static readonly Vector2 DefaultControlWindowSize = new(590f, 520f);
     private static readonly string[] DigitStrings = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
     private static readonly Dictionary<(uint FontId, float Density, int FontPx), TabularMetrics> s_tabularCache = new();
+
+    private static readonly (ImGuiKey Key, string Name)[] CapturableHotkeyKeys = BuildCapturableHotkeyKeys();
 
     internal sealed class TabularMetrics
     {
@@ -58,6 +60,8 @@ internal sealed class Dh5ReactionTimerUi
     private static readonly Vector4 GenericCol = Hex(0xB4, 0xD0, 0xE6, 1.00f);
     private static readonly Vector4 CrimsonCol = Hex(0xFF, 0x4D, 0x5A, 1.00f);
     private static readonly Vector4 FlashGoldCol = Hex(0xFF, 0xD6, 0x44, 1.00f);
+    private static readonly Vector4 GildleafCol = Hex(0xF6, 0xD3, 0x5E, 1.00f);
+    private static readonly Vector4 CeruleiteCol = Hex(0x57, 0xB8, 0xFF, 1.00f);
 
     private static readonly string[] HudModeLabels = { "Compact Pill + Depletion Bar", "Single-Arc Radial Donut" };
     private static readonly string[] ThemeLabels = Enum.GetValues<UiTheme>().Select(UiThemePalettes.DisplayName).ToArray();
@@ -70,31 +74,40 @@ internal sealed class Dh5ReactionTimerUi
     private double _previewStart = double.NegativeInfinity;
     private double _previewDuration = 15;
     private double _editUntil = double.NegativeInfinity;
-    private double _lastInteractiveSave = double.NegativeInfinity;
-    private bool _interactiveDirty;
     private bool _resetWindowPending;
-    private Settings _cachedSettings;
-    private int _cachedRevision = -1;
+    private int _observedRevision = -1;
+    private string _observedCharacterKey = "";
 
+    // Transient live preview fields during interactive HUD drag/resize/wheel (persisted only once on mouse release / wheel settle).
+    private bool _hasTransientEdit;
+    private bool _draggingHud;
+    private bool _resizingHud;
+    private bool _wheelDirty;
+    private double _lastWheelEdit = double.NegativeInfinity;
+    private double _previewHudX;
+    private double _previewHudY;
+    private double _previewHudOpacity;
+    private int _previewFontSizePixels;
+    private float _resizeStartMouseY;
+    private int _resizeStartFont;
+
+    private bool _capturingHotkey;
     private int _selectedEffectDid;
     private int _selectedReactionIndex = (int)Reaction.Pyrite;
     private string _statusMessage = "";
-    private bool _resizingHud;
-    private float _resizeStartMouseY;
-    private int _resizeStartFont;
 
     public Dh5ReactionTimerUi(Dh5TimerEngine engine)
     {
         _engine = engine;
-        _cachedSettings = engine.GetSettings();
-        _cachedRevision = engine.SettingsRevision;
+        _observedRevision = engine.SettingsRevision;
+        _observedCharacterKey = engine.ActiveCharacterKey;
     }
 
     internal void ResetLayout()
     {
         _editUntil = double.NegativeInfinity;
         _previewStart = double.NegativeInfinity;
-        _interactiveDirty = false;
+        ClearTransientEdit();
         _resetWindowPending = true;
         _statusMessage = "HUD position, size, and opacity reset.";
     }
@@ -104,7 +117,7 @@ internal sealed class Dh5ReactionTimerUi
         double now = Dh5TimerEngine.Now;
         _previewStart = now;
         _previewAlert = new();
-        _previewDuration = 12 + Math.Max(3, _engine.GetSettings().RespikeAlertSeconds);
+        _previewDuration = 12 + Math.Max(3, _engine.ReadSettingsSnapshot().RespikeAlertSeconds);
     }
 
     internal void StartEditMode()
@@ -112,53 +125,113 @@ internal sealed class Dh5ReactionTimerUi
         _editUntil = Dh5TimerEngine.Now + 20.0;
     }
 
+    private void ClearTransientEdit()
+    {
+        _hasTransientEdit = false;
+        _draggingHud = false;
+        _resizingHud = false;
+        _wheelDirty = false;
+    }
+
+    private void BeginTransientEditFrom(Settings s)
+    {
+        if (_hasTransientEdit) return;
+        _previewHudX = s.HudX;
+        _previewHudY = s.HudY;
+        _previewHudOpacity = s.HudOpacity;
+        _previewFontSizePixels = s.FontSizePixels;
+        _hasTransientEdit = true;
+    }
+
+    private void CommitTransientInteractiveEdit()
+    {
+        if (!_hasTransientEdit) return;
+        Settings copy = _engine.GetSettings();
+        copy.HudX = _previewHudX;
+        copy.HudY = _previewHudY;
+        copy.FontSizePixels = _previewFontSizePixels;
+        copy.HudOpacity = _previewHudOpacity;
+        ClearTransientEdit();
+        CommitSettings(copy);
+    }
+
     public void Render(Dh5Plugin plugin)
     {
         double now = Dh5TimerEngine.Now;
-        SyncSettings(now);
+        Settings settings = _engine.ReadSettingsSnapshot();
+        SyncTransientEdits(now);
+        settings = _engine.ReadSettingsSnapshot();
+
         var snap = _engine.Snapshot();
-        var palette = UiThemePalettes.Get(_cachedSettings.Theme);
-        RenderOverlayHud(snap, palette, now);
+        var palette = UiThemePalettes.Get(settings.Theme);
+        RenderOverlayHud(snap, settings, palette, now);
         if (plugin.WindowVisible)
-            RenderControlWindow(plugin, snap, palette, now);
+        {
+            RenderControlWindow(plugin, snap, settings, palette, now);
+        }
+        else if (_capturingHotkey)
+        {
+            _capturingHotkey = false;
+            _engine.HotkeyCaptureActive = false;
+        }
     }
 
-    private void SyncSettings(double now)
+    private void SyncTransientEdits(double now)
     {
+        string activeKey = _engine.ActiveCharacterKey;
+        if (!string.Equals(activeKey, _observedCharacterKey, StringComparison.Ordinal))
+        {
+            _observedCharacterKey = activeKey;
+            ClearTransientEdit();
+            _selectedEffectDid = 0;
+            if (_capturingHotkey)
+            {
+                _capturingHotkey = false;
+                _engine.HotkeyCaptureActive = false;
+            }
+        }
+
         int rev = _engine.SettingsRevision;
-        if (rev != _cachedRevision)
+        if (rev != _observedRevision)
         {
-            // External updates (/alch commands, ResetUi, etc.) always win over pending drag debounce.
-            _cachedSettings = _engine.GetSettings();
-            _cachedRevision = rev;
-            _interactiveDirty = false;
+            // External updates (/alch commands, ResetUi, character swap) always win over transient preview.
+            _observedRevision = rev;
+            ClearTransientEdit();
         }
-        if (_interactiveDirty && now - _lastInteractiveSave > 0.35)
+
+        bool editing = now < _editUntil;
+        bool leftDown = ImGui.IsMouseDown(ImGuiMouseButton.Left);
+
+        // Mouse-release-only persistence for drag & resize.
+        if ((_draggingHud || _resizingHud) && (!leftDown || !editing))
         {
-            _interactiveDirty = false;
-            try
-            {
-                _engine.SaveSettings(_cachedSettings);
-                _cachedRevision = _engine.SettingsRevision;
-            }
-            catch (Exception e)
-            {
-                _statusMessage = "Could not save HUD adjustment: " + e.Message;
-            }
+            CommitTransientInteractiveEdit();
+            return;
+        }
+
+        // Scroll-wheel adjustments settle once wheel stops or edit mode ends (never while mouse is dragging).
+        if (_wheelDirty && !leftDown && (now - _lastWheelEdit > 0.35 || !editing))
+        {
+            CommitTransientInteractiveEdit();
         }
     }
 
-    private void RenderOverlayHud(Dh5HudSnapshot snap, UiThemePalette palette, double now)
+    private void RenderOverlayHud(Dh5HudSnapshot snap, Settings s, UiThemePalette palette, double now)
     {
-        var s = _cachedSettings;
         bool demo = now - _previewStart < _previewDuration;
         bool editing = now < _editUntil;
-        var live = snap.View;
+
+        // Smooth 60-240 FPS depletion interpolation using monotonic end timestamp.
+        var live = HudPresentation.LiveViewForRender(snap.View, now);
 
         // Always advance live alert state so old expiries never replay after hiding/previewing.
         var liveAlert = _liveAlert.Update(live, now, s.RespikeAlertSeconds);
 
-        bool display = (s.HudEnabled || demo || editing) &&
+        bool autoHidden = HudPresentation.ShouldAutoHideHud(
+            s.HudEnabled, s.AutoHideWhenNotAlchemist, snap.AlchemistLevel, live.Mode, demo, editing);
+
+        bool display = !autoHidden &&
+            (s.HudEnabled || demo || editing) &&
             (demo || editing || live.Mode != TimerMode.Disconnected);
         if (!display) return;
 
@@ -192,8 +265,13 @@ internal sealed class Dh5ReactionTimerUi
                 ? CrimsonCol
                 : ReactionColor(view.Reaction);
 
-        float alpha = (float)Math.Clamp(s.HudOpacity, 0.25, 1.0);
-        int fontPx = alert.FontSize(s.FontSizePixels);
+        double effHudX = _hasTransientEdit ? _previewHudX : s.HudX;
+        double effHudY = _hasTransientEdit ? _previewHudY : s.HudY;
+        double effOpacity = _hasTransientEdit ? _previewHudOpacity : s.HudOpacity;
+        int effFontSize = _hasTransientEdit ? _previewFontSizePixels : s.FontSizePixels;
+
+        float alpha = (float)Math.Clamp(effOpacity, 0.25, 1.0);
+        int fontPx = alert.FontSize(effFontSize);
         string text = HudPresentation.Text(view, demo);
         string? primerHint = HudPresentation.NextPrimerHint(view);
         bool showSp = s.ShowSpellPointsBar && snap.SpellPointsMax is > 0 && snap.SpellPointsCurrent.HasValue;
@@ -205,8 +283,8 @@ internal sealed class Dh5ReactionTimerUi
             ? MeasureRadialDonut(fontPx, primerHint, showSp, editing)
             : MeasureCompactPill(fontPx, text, view, demo, s, townPaused, primerHint, showSp, editing);
 
-        float posX = vpPos.X + (float)Math.Clamp(s.HudX, 0, 1) * Math.Max(0, vpSize.X - hudSize.X);
-        float posY = vpPos.Y + (float)Math.Clamp(s.HudY, 0, 1) * Math.Max(0, vpSize.Y - hudSize.Y);
+        float posX = vpPos.X + (float)Math.Clamp(effHudX, 0, 1) * Math.Max(0, vpSize.X - hudSize.X);
+        float posY = vpPos.Y + (float)Math.Clamp(effHudY, 0, 1) * Math.Max(0, vpSize.Y - hudSize.Y);
         Vector2 hudMin = new(MathF.Round(posX), MathF.Round(posY));
 
         var dl = ImGui.GetForegroundDrawList();
@@ -217,11 +295,15 @@ internal sealed class Dh5ReactionTimerUi
 
         if (editing)
         {
-            HandleInteractiveHud(hudMin, hudSize, vpPos, vpSize, palette, now);
+            HandleInteractiveHud(s, hudMin, hudSize, vpPos, vpSize, palette, now);
         }
-        else if (expired && s.QuickRespikeEnabled && s.QuickRespikeBar >= 1 && s.QuickRespikeSlot >= 1 && !demo)
+        else if (expired && !demo)
         {
-            RenderQuickRespikePill(hudMin, hudSize, vpPos, vpSize, palette);
+            var resolved = QuickRespikeResolver.Resolve(s, view.BaseStance);
+            if (QuickRespikeResolver.HasTarget(resolved))
+            {
+                RenderQuickRespikePill(hudMin, hudSize, vpPos, vpSize, palette, resolved.Primer);
+            }
         }
     }
 
@@ -301,6 +383,15 @@ internal sealed class Dh5ReactionTimerUi
             return 0f;
         int intCols = Math.Max(2, intPart.Length);
         return (estimated ? metrics.TildeW : 0f) + intCols * metrics.DigitCellW;
+    }
+
+    // Fixed column width for the status badge in RenderHeaderStrip so "• Detail" and "• SP" never twitch during countdown.
+    internal static float ComputeHeaderBadgeColumnWidth(TabularMetrics metrics, Func<string, Vector2> measure)
+    {
+        float countdownW = metrics.GetPrefixWidth("◆ ORCHIDIUM  ", measure) + metrics.MeasureCountdownWidth(120.0, estimated: true);
+        float expiredW = metrics.GetPrefixWidth("◆ ORCHIDIUM  RE-SPIKE", measure);
+        float townW = metrics.GetPrefixWidth("◆ TOWN  RESTING", measure);
+        return MathF.Ceiling(MathF.Max(countdownW, MathF.Max(expiredW, townW)));
     }
 
     private static void DrawTabularCountdown(
@@ -643,7 +734,7 @@ internal sealed class Dh5ReactionTimerUi
         dl.AddTriangleFilled(new Vector2(br.X - 12f, br.Y - 2f), new Vector2(br.X - 2f, br.Y - 12f), new Vector2(br.X - 2f, br.Y - 2f), U32(primary));
     }
 
-    private void HandleInteractiveHud(Vector2 hudMin, Vector2 hudSize, Vector2 vpPos, Vector2 vpSize, UiThemePalette palette, double now)
+    private void HandleInteractiveHud(Settings s, Vector2 hudMin, Vector2 hudSize, Vector2 vpPos, Vector2 vpSize, UiThemePalette palette, double now)
     {
         ImGui.SetNextWindowPos(hudMin, ImGuiCond.Always);
         ImGui.SetNextWindowSize(hudSize, ImGuiCond.Always);
@@ -669,50 +760,49 @@ internal sealed class Dh5ReactionTimerUi
 
                     if (active && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
                     {
+                        BeginTransientEditFrom(s);
                         _resizingHud = inResizeGrip;
+                        _draggingHud = !inResizeGrip;
                         _resizeStartMouseY = mouse.Y;
-                        _resizeStartFont = _cachedSettings.FontSizePixels;
+                        _resizeStartFont = _previewFontSizePixels;
                     }
 
                     if (active && ImGui.IsMouseDragging(ImGuiMouseButton.Left, 0.5f))
                     {
+                        BeginTransientEditFrom(s);
                         if (_resizingHud)
                         {
                             int deltaPx = (int)MathF.Round((mouse.Y - _resizeStartMouseY) * 0.45f);
-                            int nextFont = Math.Clamp(_resizeStartFont + deltaPx, 10, 160);
-                            if (nextFont != _cachedSettings.FontSizePixels)
-                            {
-                                _cachedSettings.FontSizePixels = nextFont;
-                                _interactiveDirty = true;
-                                _lastInteractiveSave = now;
-                            }
+                            _previewFontSizePixels = Math.Clamp(_resizeStartFont + deltaPx, 10, 160);
                         }
                         else
                         {
+                            _draggingHud = true;
                             Vector2 delta = ImGui.GetMouseDragDelta(ImGuiMouseButton.Left, 0.5f);
                             ImGui.ResetMouseDragDelta(ImGuiMouseButton.Left);
                             float maxW = Math.Max(1f, vpSize.X - hudSize.X);
                             float maxH = Math.Max(1f, vpSize.Y - hudSize.Y);
-                            _cachedSettings.HudX = Math.Clamp((hudMin.X + delta.X - vpPos.X) / maxW, 0, 1);
-                            _cachedSettings.HudY = Math.Clamp((hudMin.Y + delta.Y - vpPos.Y) / maxH, 0, 1);
-                            _interactiveDirty = true;
-                            _lastInteractiveSave = now;
+                            _previewHudX = Math.Clamp((hudMin.X + delta.X - vpPos.X) / maxW, 0, 1);
+                            _previewHudY = Math.Clamp((hudMin.Y + delta.Y - vpPos.Y) / maxH, 0, 1);
                         }
                     }
-                    else if (!active)
+
+                    // Persist interactive drag/resize ONLY ONCE on mouse release.
+                    if ((_draggingHud || _resizingHud) && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
                     {
-                        _resizingHud = false;
+                        CommitTransientInteractiveEdit();
                     }
 
                     if (hovered && Math.Abs(io.MouseWheel) > 0.01f)
                     {
+                        BeginTransientEditFrom(s);
                         int dir = io.MouseWheel > 0 ? 1 : -1;
                         if (io.KeyCtrl)
-                            _cachedSettings.HudOpacity = Math.Clamp(Math.Round(_cachedSettings.HudOpacity + dir * 0.05, 2), 0.25, 1.0);
+                            _previewHudOpacity = Math.Clamp(Math.Round(_previewHudOpacity + dir * 0.05, 2), 0.25, 1.0);
                         else
-                            _cachedSettings.FontSizePixels = Math.Clamp(_cachedSettings.FontSizePixels + dir * 2, 10, 160);
-                        _interactiveDirty = true;
-                        _lastInteractiveSave = now;
+                            _previewFontSizePixels = Math.Clamp(_previewFontSizePixels + dir * 2, 10, 160);
+                        _wheelDirty = true;
+                        _lastWheelEdit = now;
                     }
 
                     var dl = ImGui.GetForegroundDrawList();
@@ -732,9 +822,10 @@ internal sealed class Dh5ReactionTimerUi
         }
     }
 
-    private void RenderQuickRespikePill(Vector2 hudMin, Vector2 hudSize, Vector2 vpPos, Vector2 vpSize, UiThemePalette palette)
+    private void RenderQuickRespikePill(Vector2 hudMin, Vector2 hudSize, Vector2 vpPos, Vector2 vpSize, UiThemePalette palette, PrimerColor primer)
     {
-        const float pillW = 148f;
+        string label = primer != PrimerColor.None ? $"Re-Spike ({primer})" : "Quick Re-Spike";
+        float pillW = primer != PrimerColor.None ? 176f : 148f;
         const float pillH = 28f; // WCAG 2.5.8 >= 24px minimum target size
         float posX = Math.Clamp(hudMin.X + (hudSize.X - pillW) * 0.5f, vpPos.X, Math.Max(vpPos.X, vpPos.X + vpSize.X - pillW));
         float belowY = hudMin.Y + hudSize.Y + 6f;
@@ -764,7 +855,7 @@ internal sealed class Dh5ReactionTimerUi
             {
                 if (ImGui.Begin("##AlchQuickRespikePill", flags))
                 {
-                    if (ImGui.Button("Quick Re-Spike", new Vector2(pillW, pillH)))
+                    if (ImGui.Button(label, new Vector2(pillW, pillH)))
                         _engine.TryInvokeQuickRespike(out _statusMessage);
                 }
             }
@@ -780,8 +871,9 @@ internal sealed class Dh5ReactionTimerUi
         }
     }
 
-    private void RenderControlWindow(Dh5Plugin plugin, Dh5HudSnapshot snap, UiThemePalette palette, double now)
+    private void RenderControlWindow(Dh5Plugin plugin, Dh5HudSnapshot snap, Settings settings, UiThemePalette palette, double now)
     {
+        bool quickCastOpen = false;
         PushTheme(palette);
         try
         {
@@ -806,7 +898,7 @@ internal sealed class Dh5ReactionTimerUi
                 if (ImGui.Begin(ControlWindowTitle, ref visible, ImGuiWindowFlags.NoCollapse))
                 {
                     plugin.WindowVisible = visible;
-                    RenderHeaderStrip(snap, palette);
+                    RenderHeaderStrip(snap, palette, now);
 
                     if (ImGui.BeginTabBar("##AlchTabs", ImGuiTabBarFlags.FittingPolicyScroll))
                     {
@@ -814,22 +906,23 @@ internal sealed class Dh5ReactionTimerUi
                         {
                             if (BeginAccentTab("HUD", palette))
                             {
-                                try { RenderHudTab(palette, now); }
+                                try { RenderHudTab(settings, palette, now); }
                                 finally { ImGui.EndTabItem(); }
                             }
                             if (BeginAccentTab("Spikes", palette))
                             {
-                                try { RenderSpikesTab(snap, palette); }
+                                try { RenderSpikesTab(snap, settings, palette); }
                                 finally { ImGui.EndTabItem(); }
                             }
                             if (BeginAccentTab("Quick-Cast", palette))
                             {
-                                try { RenderQuickCastTab(palette); }
+                                quickCastOpen = true;
+                                try { RenderQuickCastTab(snap, settings, palette); }
                                 finally { ImGui.EndTabItem(); }
                             }
                             if (BeginAccentTab("Diagnostics", palette))
                             {
-                                try { RenderDiagnosticsTab(snap, palette); }
+                                try { RenderDiagnosticsTab(snap, settings, palette); }
                                 finally { ImGui.EndTabItem(); }
                             }
                         }
@@ -859,18 +952,52 @@ internal sealed class Dh5ReactionTimerUi
         {
             PopTheme();
         }
+
+        if (!quickCastOpen && _capturingHotkey)
+        {
+            _capturingHotkey = false;
+            _engine.HotkeyCaptureActive = false;
+        }
     }
 
-    private static void RenderHeaderStrip(Dh5HudSnapshot snap, UiThemePalette palette)
+    private static void RenderHeaderStrip(Dh5HudSnapshot snap, UiThemePalette palette, double now)
     {
-        var view = snap.View;
+        var view = HudPresentation.LiveViewForRender(snap.View, now);
+        bool townPaused = view.InTown && view.Mode == TimerMode.Paused;
         Vector4 muted = ToVec4(palette.OnSurfaceVariant);
-        Vector4 col = view.InTown && view.Mode == TimerMode.Paused
+        Vector4 col = townPaused
             ? muted
             : view.Mode == TimerMode.Expired ? CrimsonCol : ReactionColor(view.Reaction);
-        ImGui.TextColored(col, $"{HudPresentation.CvdSymbol(view.Reaction)} {HudPresentation.Text(view, false)}");
-        ImGui.SameLine();
-        ImGui.TextColored(muted, $"  •  {view.Detail}");
+
+        var font = ImGui.GetFont();
+        float fontPx = ImGui.GetFontSize();
+        int fontPxInt = Math.Max(10, (int)MathF.Round(fontPx));
+        var metrics = GetTabularMetrics(font, fontPxInt);
+        float badgeColW = ComputeHeaderBadgeColumnWidth(metrics, t => CalcTextSizeAt(font, fontPx, t));
+
+        float startLocalX = ImGui.GetCursorPosX();
+        Vector2 screenPos = ImGui.GetCursorScreenPos();
+        var dl = ImGui.GetWindowDrawList();
+        uint colU32 = U32(col);
+
+        if (IsTabularCountdown(view, townPaused))
+        {
+            string prefix = $"{HudPresentation.CvdSymbol(view.Reaction)} {CountdownPrefix(view, false)}";
+            dl.AddText(font, fontPx, screenPos, colU32, prefix);
+            float prefixW = metrics.GetPrefixWidth(prefix, t => CalcTextSizeAt(font, fontPx, t));
+            DrawTabularCountdown(dl, font, fontPx, new Vector2(screenPos.X + prefixW, screenPos.Y),
+                colU32, null, view.Remaining!.Value, view.Estimated, metrics);
+        }
+        else
+        {
+            string badge = $"{HudPresentation.CvdSymbol(view.Reaction)} {HudPresentation.Text(view, false)}";
+            dl.AddText(font, fontPx, screenPos, colU32, badge);
+        }
+
+        // Fixed X column prevents proportional-digit twitch on "• Detail" and "• SP".
+        ImGui.Dummy(new Vector2(badgeColW, metrics.LineH));
+        ImGui.SameLine(startLocalX + badgeColW + 8f);
+        ImGui.TextColored(muted, $"•  {view.Detail}");
         if (snap.SpellPointsMax is > 0 && snap.SpellPointsCurrent.HasValue)
         {
             ImGui.SameLine();
@@ -879,41 +1006,49 @@ internal sealed class Dh5ReactionTimerUi
         ImGui.Spacing();
     }
 
-    private void RenderHudTab(UiThemePalette palette, double now)
+    private void RenderHudTab(Settings readOnlySettings, UiThemePalette palette, double now)
     {
-        var s = _interactiveDirty ? _cachedSettings.Copy() : _engine.GetSettings();
-        bool changed = false;
+        Settings? edited = null;
+        Settings Edit() => edited ??= readOnlySettings.Copy();
 
-        bool enabled = s.HudEnabled;
-        if (ImGui.Checkbox("Show In-Frame HUD", ref enabled)) { s.HudEnabled = enabled; changed = true; }
+        bool enabled = readOnlySettings.HudEnabled;
+        if (ImGui.Checkbox("Show In-Frame HUD", ref enabled)) Edit().HudEnabled = enabled;
 
-        int themeIndex = (int)s.Theme;
+        bool autoHide = readOnlySettings.AutoHideWhenNotAlchemist;
+        if (ImGui.Checkbox("Auto-hide idle HUD on non-Alchemist characters", ref autoHide))
+            Edit().AutoHideWhenNotAlchemist = autoHide;
+
+        int themeIndex = (int)readOnlySettings.Theme;
         if (ImGui.Combo("UI Theme", ref themeIndex, ThemeLabels, ThemeLabels.Length))
-        {
-            s.Theme = (UiTheme)themeIndex;
-            changed = true;
-        }
+            Edit().Theme = (UiTheme)themeIndex;
 
-        int modeIndex = (int)s.HudMode;
+        int modeIndex = (int)readOnlySettings.HudMode;
         if (ImGui.Combo("HUD Style", ref modeIndex, HudModeLabels, HudModeLabels.Length))
+            Edit().HudMode = (HudDisplayMode)modeIndex;
+
+        int fontPx = _hasTransientEdit ? _previewFontSizePixels : readOnlySettings.FontSizePixels;
+        if (ImGui.SliderInt("Font Size (px)", ref fontPx, 10, 160))
         {
-            s.HudMode = (HudDisplayMode)modeIndex;
-            changed = true;
+            ClearTransientEdit();
+            Edit().FontSizePixels = fontPx;
         }
 
-        int fontPx = s.FontSizePixels;
-        if (ImGui.SliderInt("Font Size (px)", ref fontPx, 10, 160)) { s.FontSizePixels = fontPx; changed = true; }
+        float opacity = (float)(_hasTransientEdit ? _previewHudOpacity : readOnlySettings.HudOpacity);
+        if (ImGui.SliderFloat("HUD Opacity", ref opacity, 0.25f, 1.0f, "%.2f"))
+        {
+            ClearTransientEdit();
+            Edit().HudOpacity = Math.Round(opacity, 2);
+        }
 
-        float opacity = (float)s.HudOpacity;
-        if (ImGui.SliderFloat("HUD Opacity", ref opacity, 0.25f, 1.0f, "%.2f")) { s.HudOpacity = Math.Round(opacity, 2); changed = true; }
+        bool showBar = readOnlySettings.ShowDepletionBar;
+        if (ImGui.Checkbox("Show Smooth Depletion Bar & Warning Notch", ref showBar))
+            Edit().ShowDepletionBar = showBar;
 
-        bool showBar = s.ShowDepletionBar;
-        if (ImGui.Checkbox("Show Smooth Depletion Bar & Warning Notch", ref showBar)) { s.ShowDepletionBar = showBar; changed = true; }
+        bool showSp = readOnlySettings.ShowSpellPointsBar;
+        if (ImGui.Checkbox("Show Astral Blue Spell Points Micro-Bar", ref showSp))
+            Edit().ShowSpellPointsBar = showSp;
 
-        bool showSp = s.ShowSpellPointsBar;
-        if (ImGui.Checkbox("Show Astral Blue Spell Points Micro-Bar", ref showSp)) { s.ShowSpellPointsBar = showSp; changed = true; }
-
-        if (changed) CommitSettings(s);
+        if (edited is not null) CommitSettings(edited);
 
         ImGui.Spacing();
         ImGui.Separator();
@@ -924,8 +1059,15 @@ internal sealed class Dh5ReactionTimerUi
         bool editing = now < _editUntil;
         if (ImGui.Button(editing ? "Lock HUD Now" : "Move / Resize (20s)", new Vector2(165, 30)))
         {
-            if (editing) _editUntil = now;
-            else StartEditMode();
+            if (editing)
+            {
+                _editUntil = now;
+                if (_hasTransientEdit) CommitTransientInteractiveEdit();
+            }
+            else
+            {
+                StartEditMode();
+            }
         }
         ImGui.SameLine();
         if (ImGui.Button("Reset Layout", new Vector2(120, 30)))
@@ -936,32 +1078,28 @@ internal sealed class Dh5ReactionTimerUi
         ImGui.TextColored(ToVec4(palette.OnSurfaceVariant), "While Move/Resize is active: drag HUD, scroll wheel for font px, Ctrl+wheel for opacity.");
     }
 
-    private void RenderSpikesTab(Dh5HudSnapshot snap, UiThemePalette palette)
+    private void RenderSpikesTab(Dh5HudSnapshot snap, Settings readOnlySettings, UiThemePalette palette)
     {
-        var s = _engine.GetSettings();
-        bool changed = false;
+        Settings? edited = null;
+        Settings Edit() => edited ??= readOnlySettings.Copy();
 
-        float warn = (float)s.WarningSeconds;
+        float warn = (float)readOnlySettings.WarningSeconds;
         if (ImGui.SliderFloat("Pre-Expiry Warning (sec)", ref warn, 0f, 10f, "%.1f s"))
-        {
-            s.WarningSeconds = Math.Round(warn, 1);
-            changed = true;
-        }
+            Edit().WarningSeconds = Math.Round(warn, 1);
 
-        int alertSec = s.RespikeAlertSeconds;
+        int alertSec = readOnlySettings.RespikeAlertSeconds;
         if (ImGui.SliderInt("Re-Spike Alert Pulse (sec, 0 = off)", ref alertSec, 0, 60))
-        {
-            s.RespikeAlertSeconds = alertSec;
-            changed = true;
-        }
+            Edit().RespikeAlertSeconds = alertSec;
 
-        bool sound = s.SoundOnExpiry;
-        if (ImGui.Checkbox("Play Sound on Expiry (MessageBeep)", ref sound)) { s.SoundOnExpiry = sound; changed = true; }
+        bool sound = readOnlySettings.SoundOnExpiry;
+        if (ImGui.Checkbox("Play Sound on Expiry (MessageBeep)", ref sound))
+            Edit().SoundOnExpiry = sound;
 
-        bool town = s.SuppressAlertsInTown;
-        if (ImGui.Checkbox("Suppress Re-Spike Alerts in Town / Shrines", ref town)) { s.SuppressAlertsInTown = town; changed = true; }
+        bool town = readOnlySettings.SuppressAlertsInTown;
+        if (ImGui.Checkbox("Suppress Re-Spike Alerts in Town / Shrines", ref town))
+            Edit().SuppressAlertsInTown = town;
 
-        if (changed) CommitSettings(s);
+        if (edited is not null) CommitSettings(edited);
 
         ImGui.Spacing();
         ImGui.Separator();
@@ -972,55 +1110,291 @@ internal sealed class Dh5ReactionTimerUi
         if (snap.View.BaseStance != Reaction.Any)
         {
             string? next = ReactionMatcher.NextPrimerFor(snap.View.BaseStance);
+            string predictedSuffix = snap.PredictedNextSpike.HasValue ? $"  →  Next Spike: {snap.PredictedNextSpike.Value}" : "";
             ImGui.Spacing();
-            ImGui.TextColored(ToVec4(palette.Primary), $"Detected Stance: {snap.View.BaseStance}  →  Next Primer: {next}");
+            ImGui.TextColored(ToVec4(palette.Primary), $"Active Stance: {snap.View.BaseStance}  →  Cast {next}{predictedSuffix}");
         }
     }
 
-    private void RenderQuickCastTab(UiThemePalette palette)
+    private void RenderQuickCastTab(Dh5HudSnapshot snap, Settings readOnlySettings, UiThemePalette palette)
     {
-        var s = _engine.GetSettings();
-        bool changed = false;
+        Settings? edited = null;
+        Settings Edit() => edited ??= readOnlySettings.Copy();
 
-        ImGui.TextWrapped("Configure a cheap primer-flip SLA or spell hotbar slot for one-click or /alch respike invocation without dropping mouselook or target selection (1 player action = 1 InvokeHotbar). Leave Bar/Slot at 0 to keep disabled.");
+        ImGui.TextWrapped("Configure stance-aware primer spells (Crimsonite, Gildleaf, Ceruleite) or a fallback slot for one-click, hotkey, or /alch respike casting without dropping mouselook or target selection (1 player action = 1 InvokeHotbar or InvokeAction).");
         ImGui.Spacing();
 
-        bool enabled = s.QuickRespikeEnabled;
-        if (ImGui.Checkbox("Enable Quick Re-Spike (InvokeHotbar)", ref enabled)) { s.QuickRespikeEnabled = enabled; changed = true; }
+        bool enabled = readOnlySettings.QuickRespikeEnabled;
+        if (ImGui.Checkbox("Enable Quick Re-Spike (InvokeHotbar / InvokeAction)", ref enabled))
+            Edit().QuickRespikeEnabled = enabled;
 
-        int bar = s.QuickRespikeBar;
-        if (ImGui.SliderInt("Hotbar Number (0 = unset, 1–20)", ref bar, 0, 20)) { s.QuickRespikeBar = bar; changed = true; }
+        // Global Hotkey Recorder
+        string currentHotkey = string.IsNullOrEmpty(readOnlySettings.QuickRespikeHotkey)
+            ? "(Unassigned)"
+            : readOnlySettings.QuickRespikeHotkey;
+        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant), $"Quick Re-Spike Hotkey: {currentHotkey}");
+        ImGui.SameLine();
+        string recLabel = _capturingHotkey ? "Press key... (Esc cancels)" : "Record Hotkey";
+        if (ImGui.Button(recLabel, new Vector2(185, 26)))
+        {
+            _capturingHotkey = !_capturingHotkey;
+            _engine.HotkeyCaptureActive = _capturingHotkey;
+        }
+        ImGui.SameLine();
+        if (ImGui.Button("Clear##Hotkey", new Vector2(65, 26)))
+        {
+            _capturingHotkey = false;
+            _engine.HotkeyCaptureActive = false;
+            if (!string.IsNullOrEmpty(readOnlySettings.QuickRespikeHotkey))
+                Edit().QuickRespikeHotkey = "";
+            _statusMessage = "Quick Re-Spike hotkey cleared.";
+        }
 
-        int slot = s.QuickRespikeSlot;
-        if (ImGui.SliderInt("Slot Number (0 = unset, 1–10)", ref slot, 0, 10)) { s.QuickRespikeSlot = slot; changed = true; }
-
-        if (changed) CommitSettings(s);
+        if (_capturingHotkey)
+        {
+            _engine.HotkeyCaptureActive = true;
+            if (TryCaptureHotkeyFromImGui(out bool cancelled, out string capturedChord))
+            {
+                _capturingHotkey = false;
+                _engine.HotkeyCaptureActive = false;
+                if (cancelled)
+                {
+                    _statusMessage = "Hotkey capture cancelled.";
+                }
+                else
+                {
+                    Edit().QuickRespikeHotkey = capturedChord;
+                    _statusMessage = $"Quick Re-Spike hotkey set to {capturedChord}.";
+                }
+            }
+        }
 
         ImGui.Spacing();
-        if (ImGui.Button("Test Quick Re-Spike Now", new Vector2(200, 30)))
+        if (ImGui.Button("Scan Hotbars & Spellbook for Primers", new Vector2(250, 28)))
+        {
+            PrimerScanResult scan = _engine.ScanForPrimerSpells();
+            if (scan.FoundCount > 0)
+            {
+                Settings target = Edit();
+                var parts = new List<string>(3);
+                if (scan.Crimsonite is { } red)
+                {
+                    target.CrimsoniteBar = red.Bar;
+                    target.CrimsoniteSlot = red.Slot;
+                    target.CrimsoniteSpellDid = red.SpellDid;
+                    parts.Add($"Crimsonite: {DescribeDetectedSlot(red)}");
+                }
+                if (scan.Gildleaf is { } yel)
+                {
+                    target.GildleafBar = yel.Bar;
+                    target.GildleafSlot = yel.Slot;
+                    target.GildleafSpellDid = yel.SpellDid;
+                    parts.Add($"Gildleaf: {DescribeDetectedSlot(yel)}");
+                }
+                if (scan.Ceruleite is { } blu)
+                {
+                    target.CeruleiteBar = blu.Bar;
+                    target.CeruleiteSlot = blu.Slot;
+                    target.CeruleiteSpellDid = blu.SpellDid;
+                    parts.Add($"Ceruleite: {DescribeDetectedSlot(blu)}");
+                }
+                _statusMessage = $"Detected {scan.FoundCount}/3 primers ({string.Join(" | ", parts)}).";
+            }
+            else
+            {
+                _statusMessage = $"No primer spells found (scanned {scan.HotbarSlotsScanned} hotbar slots, {scan.SpellbookSpellsScanned} spellbook entries).";
+            }
+        }
+        ImGui.SameLine();
+        if (ImGui.Button("Test Quick Re-Spike Now", new Vector2(180, 28)))
             _engine.TryInvokeQuickRespike(out _statusMessage);
+
+        ImGui.Spacing();
+        ImGui.TextColored(ToVec4(palette.Primary), "Stance-Aware Primer Slots (Bar 1–20 / Slot 1–10, or Spell DID)");
+
+        if (ImGui.BeginTable("##PrimerTargetsTable", 4, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
+        {
+            try
+            {
+                ImGui.TableSetupColumn("Primer (Breaks Stance)", ImGuiTableColumnFlags.WidthStretch, 1.5f);
+                ImGui.TableSetupColumn("Bar (0–20)", ImGuiTableColumnFlags.WidthFixed, 92);
+                ImGui.TableSetupColumn("Slot (0–10)", ImGuiTableColumnFlags.WidthFixed, 92);
+                ImGui.TableSetupColumn("Spell DID", ImGuiTableColumnFlags.WidthFixed, 108);
+                ImGui.TableHeadersRow();
+
+                RenderPrimerRow("Crimsonite (Verdanite)", CrimsonCol, "red",
+                    readOnlySettings.CrimsoniteBar, readOnlySettings.CrimsoniteSlot, readOnlySettings.CrimsoniteSpellDid,
+                    b => Edit().CrimsoniteBar = b, sl => Edit().CrimsoniteSlot = sl, d => Edit().CrimsoniteSpellDid = d);
+
+                RenderPrimerRow("Gildleaf (Orchidium)", GildleafCol, "yel",
+                    readOnlySettings.GildleafBar, readOnlySettings.GildleafSlot, readOnlySettings.GildleafSpellDid,
+                    b => Edit().GildleafBar = b, sl => Edit().GildleafSlot = sl, d => Edit().GildleafSpellDid = d);
+
+                RenderPrimerRow("Ceruleite (Pyrite)", CeruleiteCol, "blu",
+                    readOnlySettings.CeruleiteBar, readOnlySettings.CeruleiteSlot, readOnlySettings.CeruleiteSpellDid,
+                    b => Edit().CeruleiteBar = b, sl => Edit().CeruleiteSlot = sl, d => Edit().CeruleiteSpellDid = d);
+            }
+            finally
+            {
+                ImGui.EndTable();
+            }
+        }
+
+        // Show live resolution preview for current stance
+        var previewResolved = QuickRespikeResolver.Resolve(edited ?? readOnlySettings, snap.View.BaseStance);
+        string resolvedDesc = QuickRespikeResolver.HasValidHotbar(previewResolved.Bar, previewResolved.Slot)
+            ? $"Bar {previewResolved.Bar}, Slot {previewResolved.Slot}"
+            : previewResolved.SpellDid > 0
+                ? $"Spell DID {previewResolved.SpellDid}"
+                : previewResolved.Source;
+        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant),
+            $"Current Stance: {snap.View.BaseStance}  →  Active Target: {(previewResolved.Primer != PrimerColor.None ? previewResolved.Primer + " " : "")}({resolvedDesc})");
+
+        ImGui.Spacing();
+        if (ImGui.CollapsingHeader("Fallback / Generic Re-Spike Slot"))
+        {
+            int bar = readOnlySettings.QuickRespikeBar;
+            if (ImGui.SliderInt("Generic Bar (0 = unset, 1–20)", ref bar, 0, 20))
+                Edit().QuickRespikeBar = bar;
+
+            int slot = readOnlySettings.QuickRespikeSlot;
+            if (ImGui.SliderInt("Generic Slot (0 = unset, 1–10)", ref slot, 0, 10))
+                Edit().QuickRespikeSlot = slot;
+
+            int spellDid = readOnlySettings.QuickRespikeSpellDid;
+            ImGui.SetNextItemWidth(160);
+            if (ImGui.InputInt("Generic Spell DID (0 = unset)", ref spellDid, 0, 0))
+                Edit().QuickRespikeSpellDid = Math.Max(0, spellDid);
+        }
+
+        if (edited is not null) CommitSettings(edited);
 
         ImGui.Spacing();
         ImGui.Separator();
         Vector4 muted = ToVec4(palette.OnSurfaceVariant);
         ImGui.TextColored(ToVec4(palette.Primary), "Chat Commands (/alch)");
-        ImGui.TextColored(muted, "  /alch status                     — Show current spike, stance, and SP");
+        ImGui.TextColored(muted, "  /alch status                     — Show current spike, Alch lv, stance, next spike, SP");
         ImGui.TextColored(muted, "  /alch warn <0-10>                — Set pre-expiry warning seconds");
         ImGui.TextColored(muted, "  /alch hud [on|off|pill|donut]    — Toggle HUD or switch gauge mode");
+        ImGui.TextColored(muted, "  /alch autohide [on|off]          — Toggle auto-hide idle HUD on non-Alchemists");
         ImGui.TextColored(muted, "  /alch town [on|off]              — Toggle town/shrine alert suppression");
         ImGui.TextColored(muted, "  /alch theme <eberron|cannith|feywild> — Switch DDO Material Dark theme");
-        ImGui.TextColored(muted, "  /alch respike                    — Trigger configured Quick Re-Spike slot");
+        ImGui.TextColored(muted, "  /alch respike                    — Trigger stance-aware Quick Re-Spike");
         ImGui.TextColored(muted, "  /alch reset                      — Reset HUD position, size, and opacity");
     }
 
-    private void RenderDiagnosticsTab(Dh5HudSnapshot snap, UiThemePalette palette)
+    private static void RenderPrimerRow(
+        string label, Vector4 color, string idSuffix,
+        int barVal, int slotVal, int didVal,
+        Action<int> setBar, Action<int> setSlot, Action<int> setDid)
     {
-        var s = _engine.GetSettings();
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        ImGui.TextColored(color, label);
+
+        ImGui.TableNextColumn();
+        ImGui.SetNextItemWidth(-1);
+        int bar = barVal;
+        if (ImGui.InputInt($"##bar_{idSuffix}", ref bar, 1, 5))
+            setBar(Math.Clamp(bar, 0, 20));
+
+        ImGui.TableNextColumn();
+        ImGui.SetNextItemWidth(-1);
+        int slot = slotVal;
+        if (ImGui.InputInt($"##slot_{idSuffix}", ref slot, 1, 2))
+            setSlot(Math.Clamp(slot, 0, 10));
+
+        ImGui.TableNextColumn();
+        ImGui.SetNextItemWidth(-1);
+        int did = didVal;
+        if (ImGui.InputInt($"##did_{idSuffix}", ref did, 0, 0))
+            setDid(Math.Max(0, did));
+    }
+
+    private static string DescribeDetectedSlot(DetectedPrimerSlot slot)
+    {
+        string loc = QuickRespikeResolver.HasValidHotbar(slot.Bar, slot.Slot)
+            ? $"B{slot.Bar}S{slot.Slot}"
+            : $"DID {slot.SpellDid}";
+        return string.IsNullOrWhiteSpace(slot.SpellName) ? loc : $"{slot.SpellName} ({loc})";
+    }
+
+    private static bool TryCaptureHotkeyFromImGui(out bool cancelled, out string normalizedChord)
+    {
+        cancelled = false;
+        normalizedChord = "";
+        if (ImGui.IsKeyPressed(ImGuiKey.Escape, false))
+        {
+            cancelled = true;
+            return true;
+        }
+
+        var io = ImGui.GetIO();
+        foreach (var (key, name) in CapturableHotkeyKeys)
+        {
+            if (!ImGui.IsKeyPressed(key, false)) continue;
+            var chord = new HotkeyChord(io.KeyCtrl, io.KeyAlt, io.KeyShift, name);
+            string normalized = HotkeyChord.Normalize(chord.ToString());
+            if (!string.IsNullOrEmpty(normalized))
+            {
+                normalizedChord = normalized;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static (ImGuiKey Key, string Name)[] BuildCapturableHotkeyKeys()
+    {
+        var list = new List<(ImGuiKey, string)>(72);
+        for (int i = 0; i < 26; i++)
+            list.Add((ImGuiKey.A + i, ((char)('A' + i)).ToString()));
+        for (int i = 0; i < 10; i++)
+            list.Add((ImGuiKey._0 + i, ((char)('0' + i)).ToString()));
+        for (int i = 0; i < 24; i++)
+            list.Add((ImGuiKey.F1 + i, "F" + (i + 1).ToString(CultureInfo.InvariantCulture)));
+        for (int i = 0; i < 10; i++)
+            list.Add((ImGuiKey.Keypad0 + i, "Num" + i.ToString(CultureInfo.InvariantCulture)));
+
+        list.Add((ImGuiKey.Space, "Space"));
+        list.Add((ImGuiKey.Tab, "Tab"));
+        list.Add((ImGuiKey.Enter, "Enter"));
+        list.Add((ImGuiKey.Backspace, "Backspace"));
+        list.Add((ImGuiKey.Insert, "Insert"));
+        list.Add((ImGuiKey.Delete, "Delete"));
+        list.Add((ImGuiKey.Home, "Home"));
+        list.Add((ImGuiKey.End, "End"));
+        list.Add((ImGuiKey.PageUp, "PageUp"));
+        list.Add((ImGuiKey.PageDown, "PageDown"));
+        list.Add((ImGuiKey.UpArrow, "Up"));
+        list.Add((ImGuiKey.DownArrow, "Down"));
+        list.Add((ImGuiKey.LeftArrow, "Left"));
+        list.Add((ImGuiKey.RightArrow, "Right"));
+        list.Add((ImGuiKey.GraveAccent, "Tilde"));
+        list.Add((ImGuiKey.Minus, "Minus"));
+        list.Add((ImGuiKey.Equal, "Equals"));
+        return list.ToArray();
+    }
+
+    private void RenderDiagnosticsTab(Dh5HudSnapshot snap, Settings readOnlySettings, UiThemePalette palette)
+    {
+        string charLabel = snap.CharacterId.HasValue
+            ? (string.IsNullOrWhiteSpace(snap.CharacterName)
+                ? snap.CharacterId.Value.ToString("X", CultureInfo.InvariantCulture)
+                : $"{snap.CharacterName} ({snap.CharacterId.Value:X})")
+            : "Offline";
+        string alchLv = snap.AlchemistLevel.HasValue ? snap.AlchemistLevel.Value.ToString(CultureInfo.InvariantCulture) : "—";
+        string nextSpike = snap.PredictedNextSpike.HasValue ? snap.PredictedNextSpike.Value.ToString() : "—";
+        string profile = string.IsNullOrEmpty(_engine.ActiveCharacterKey) ? "(default)" : _engine.ActiveCharacterKey;
+
         ImGui.TextColored(ToVec4(palette.OnSurfaceVariant),
-            $"Character: {(snap.CharacterId.HasValue ? snap.CharacterId.Value.ToString("X", CultureInfo.InvariantCulture) : "Offline")} | Town: {(snap.InTown ? "Yes" : "No")} | /alch: {(_engine.ChatCommandRegistered ? "Active" : "Unavailable")}");
+            $"Character: {charLabel} | Town: {(snap.InTown ? "Yes" : "No")} | /alch: {(_engine.ChatCommandRegistered ? "Active" : "Unavailable")}");
+        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant),
+            $"Alch Lv: {alchLv} | Engine Stance: {snap.EngineStance} | Last Primer: {snap.MostRecentPrimer} | Next Spike: {nextSpike}");
+        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant), $"Profile: {profile}");
         ImGui.Spacing();
 
-        if (ImGui.BeginTable("##EffectsTable", 5, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY, new Vector2(0, 195)))
+        if (ImGui.BeginTable("##EffectsTable", 5, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY, new Vector2(0, 185)))
         {
             try
             {
@@ -1032,7 +1406,7 @@ internal sealed class Dh5ReactionTimerUi
                 ImGui.TableHeadersRow();
 
                 var effects = _engine.GetEffects().ToDictionary(x => x.Did);
-                foreach (int id in s.EffectMappings.Keys)
+                foreach (int id in readOnlySettings.EffectMappings.Keys)
                     if (!effects.ContainsKey(id)) effects[id] = new EffectInfo(id, "(saved mapping)", null, 0);
 
                 foreach (var effect in effects.Values.OrderByDescending(e => ReactionMatcher.Match(e.Name, e.Duration).HasValue).ThenBy(e => e.Name))
@@ -1053,7 +1427,7 @@ internal sealed class Dh5ReactionTimerUi
                         double age = Dh5TimerEngine.Now - effect.LastSeen;
                         ImGui.TextUnformatted(effect.LastSeen == 0 ? "Saved" : age < 2 ? "Now" : $"{age:0}s");
                         ImGui.TableNextColumn();
-                        ImGui.TextUnformatted(s.EffectMappings.TryGetValue(effect.Did, out var m) ? m.ToString() : "Auto");
+                        ImGui.TextUnformatted(readOnlySettings.EffectMappings.TryGetValue(effect.Did, out var m) ? m.ToString() : "Auto");
                     }
                     finally
                     {
@@ -1076,17 +1450,20 @@ internal sealed class Dh5ReactionTimerUi
             if (_selectedEffectDid == 0) _statusMessage = "Select an effect row first.";
             else
             {
-                s.EffectMappings[_selectedEffectDid] = (Reaction)_selectedReactionIndex;
-                CommitSettings(s);
+                Settings copy = readOnlySettings.Copy();
+                copy.EffectMappings[_selectedEffectDid] = (Reaction)_selectedReactionIndex;
+                CommitSettings(copy);
                 _statusMessage = $"Mapped DID {_selectedEffectDid} -> {(Reaction)_selectedReactionIndex}.";
             }
         }
         ImGui.SameLine();
         if (ImGui.Button("Clear Override", new Vector2(118, 28)))
         {
-            if (_selectedEffectDid != 0 && s.EffectMappings.Remove(_selectedEffectDid))
+            if (_selectedEffectDid != 0 && readOnlySettings.EffectMappings.ContainsKey(_selectedEffectDid))
             {
-                CommitSettings(s);
+                Settings copy = readOnlySettings.Copy();
+                copy.EffectMappings.Remove(_selectedEffectDid);
+                CommitSettings(copy);
                 _statusMessage = $"Cleared override for DID {_selectedEffectDid}.";
             }
         }
@@ -1102,10 +1479,8 @@ internal sealed class Dh5ReactionTimerUi
     {
         try
         {
-            _interactiveDirty = false;
             _engine.SaveSettings(s);
-            _cachedSettings = _engine.GetSettings();
-            _cachedRevision = _engine.SettingsRevision;
+            _observedRevision = _engine.SettingsRevision;
         }
         catch (Exception e)
         {

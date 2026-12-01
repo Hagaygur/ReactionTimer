@@ -70,6 +70,71 @@ internal static class Program
         Assert(ReactionMatcher.NextPrimerFor(Reaction.Verdanite) == "Crimsonite", "Verdanite next primer is Crimsonite");
         Assert(ReactionMatcher.NextPrimerFor(Reaction.Any) is null, "Any stance has no specific primer");
 
+        // Authoritative DDO engine Alchemist property IDs, stance flags, primer colors & next-spike prediction
+        Assert(AlchemistPropertyIds.CharacterAlchemistLevelPropertyId == 0x1000BBE1u &&
+               ReactionMatcher.CharacterAlchemistLevelPropertyId == 0x1000BBE1u &&
+               AlchemistPropertyIds.CharacterIsAlchemistGreenPropertyId == 0x1000BD99u &&
+               AlchemistPropertyIds.CharacterIsAlchemistPurplePropertyId == 0x1000BD9Au &&
+               AlchemistPropertyIds.CharacterIsAlchemistOrangePropertyId == 0x1000BD9Bu &&
+               AlchemistPropertyIds.CharacterMostRecentSpellColorPropertyId == 0x1000BEE5u &&
+               AlchemistPropertyIds.AlchemistBlueCountPropertyId == 0x1000BD96u &&
+               AlchemistPropertyIds.AlchemistRedCountPropertyId == 0x1000BD97u &&
+               AlchemistPropertyIds.AlchemistYellowCountPropertyId == 0x1000BD98u,
+            "verified DDO Alchemist engine property IDs match spec");
+        Assert((int)PrimerColor.None == 0 && (int)PrimerColor.Gildleaf == 1 &&
+               (int)PrimerColor.Ceruleite == 2 && (int)PrimerColor.Crimsonite == 3,
+            "PrimerColor enum values match CharacterMostRecentSpellColor encoding");
+        Assert(ReactionMatcher.PrimerColorFromPropertyValue(1) == PrimerColor.Gildleaf &&
+               ReactionMatcher.PrimerColorFromPropertyValue(2) == PrimerColor.Ceruleite &&
+               ReactionMatcher.PrimerColorFromPropertyValue(3) == PrimerColor.Crimsonite &&
+               ReactionMatcher.PrimerColorFromPropertyValue(0) == PrimerColor.None &&
+               ReactionMatcher.PrimerColorFromPropertyValue(null) == PrimerColor.None &&
+               ReactionMatcher.PrimerColorFromPropertyValue(99) == PrimerColor.None,
+            "PrimerColorFromPropertyValue maps 1/2/3 and rejects out-of-range values");
+        Assert(ReactionMatcher.EvaluateEngineStance(true, false, false) == Reaction.Pyrite &&
+               ReactionMatcher.EvaluateEngineStance(false, true, false) == Reaction.Orchidium &&
+               ReactionMatcher.EvaluateEngineStance(false, false, true) == Reaction.Verdanite &&
+               ReactionMatcher.EvaluateEngineStance(false, false, false) == Reaction.Any,
+            "EvaluateEngineStance resolves single active stance and none");
+        Assert(ReactionMatcher.EvaluateEngineStance(true, true, true) == Reaction.Pyrite &&
+               ReactionMatcher.EvaluateEngineStance(true, false, true) == Reaction.Pyrite &&
+               ReactionMatcher.EvaluateEngineStance(false, true, true) == Reaction.Orchidium,
+            "EvaluateEngineStance applies deterministic priority Pyrite > Orchidium > Verdanite");
+        Assert(ReactionMatcher.RequiredPrimerColorFor(Reaction.Pyrite) == PrimerColor.Ceruleite &&
+               ReactionMatcher.RequiredPrimerColorFor(Reaction.Orchidium) == PrimerColor.Gildleaf &&
+               ReactionMatcher.RequiredPrimerColorFor(Reaction.Verdanite) == PrimerColor.Crimsonite &&
+               ReactionMatcher.RequiredPrimerColorFor(Reaction.Any) == PrimerColor.None,
+            "RequiredPrimerColorFor maps each Reaction stance to its opposing primer");
+        Assert(ReactionMatcher.PredictNextSpikeReaction(Reaction.Pyrite, PrimerColor.Crimsonite) == Reaction.Orchidium &&
+               ReactionMatcher.PredictNextSpikeReaction(Reaction.Pyrite, PrimerColor.Gildleaf) == Reaction.Verdanite &&
+               ReactionMatcher.PredictNextSpikeReaction(Reaction.Pyrite, PrimerColor.Ceruleite) is null &&
+               ReactionMatcher.PredictNextSpikeReaction(Reaction.Pyrite, PrimerColor.None) is null,
+            "PredictNextSpikeReaction computes Pyrite transitions accurately");
+        Assert(ReactionMatcher.PredictNextSpikeReaction(Reaction.Orchidium, PrimerColor.Crimsonite) == Reaction.Pyrite &&
+               ReactionMatcher.PredictNextSpikeReaction(Reaction.Orchidium, PrimerColor.Ceruleite) == Reaction.Verdanite &&
+               ReactionMatcher.PredictNextSpikeReaction(Reaction.Orchidium, PrimerColor.Gildleaf) is null &&
+               ReactionMatcher.PredictNextSpikeReaction(Reaction.Orchidium, PrimerColor.None) is null,
+            "PredictNextSpikeReaction computes Orchidium transitions accurately");
+        Assert(ReactionMatcher.PredictNextSpikeReaction(Reaction.Verdanite, PrimerColor.Gildleaf) == Reaction.Pyrite &&
+               ReactionMatcher.PredictNextSpikeReaction(Reaction.Verdanite, PrimerColor.Ceruleite) == Reaction.Orchidium &&
+               ReactionMatcher.PredictNextSpikeReaction(Reaction.Verdanite, PrimerColor.Crimsonite) is null &&
+               ReactionMatcher.PredictNextSpikeReaction(Reaction.Any, PrimerColor.Crimsonite) is null,
+            "PredictNextSpikeReaction computes Verdanite and Any transitions accurately");
+        Assert(ReactionMatcher.ClassifyPrimerSpellName("Crimsonite Vial") == PrimerColor.Crimsonite &&
+               ReactionMatcher.ClassifyPrimerSpellName("Multivial of Poison") == PrimerColor.Crimsonite &&
+               ReactionMatcher.ClassifyPrimerSpellName("Vial of Flame") == PrimerColor.Crimsonite &&
+               ReactionMatcher.ClassifyPrimerSpellName("Gildleaf Admixture") == PrimerColor.Gildleaf &&
+               ReactionMatcher.ClassifyPrimerSpellName("Curative Admixture: Cure Critical Wounds") == PrimerColor.Gildleaf &&
+               ReactionMatcher.ClassifyPrimerSpellName("Flash Freeze") == PrimerColor.Gildleaf &&
+               ReactionMatcher.ClassifyPrimerSpellName("Ceruleite Ward") == PrimerColor.Ceruleite &&
+               ReactionMatcher.ClassifyPrimerSpellName("Cerulite Shielding") == PrimerColor.Ceruleite &&
+               ReactionMatcher.ClassifyPrimerSpellName("Greater Liquid Courage") == PrimerColor.Ceruleite &&
+               ReactionMatcher.ClassifyPrimerSpellName("Goldskin Potion") == PrimerColor.Ceruleite &&
+               ReactionMatcher.ClassifyPrimerSpellName("Fireball") == PrimerColor.None &&
+               ReactionMatcher.ClassifyPrimerSpellName("") == PrimerColor.None &&
+               ReactionMatcher.ClassifyPrimerSpellName(null) == PrimerColor.None,
+            "ClassifyPrimerSpellName classifies explicit primers, canonical Alchemist spells, and ignores non-Alchemist spells");
+
         // Town suppression, shrine pause-change resync, & base-stance exposure in TimerState
         s.Reset(true);
         s.SetBaseStance(Reaction.Pyrite);
@@ -108,6 +173,45 @@ internal static class Program
         Assert(!s.IsPaused(20) && s.Read(108).Mode == TimerMode.Active && s.Read(108).Remaining == 6,
             "shrine unpause scan resync transitions paused spike back to active countdown");
 
+        // Smooth 60+ FPS render timing (ActiveEndMonotonic + LiveViewForRender) & non-Alchemist auto-hide
+        s.Reset(true);
+        s.Apply(30, 300, Reaction.Pyrite, 12, 12, false, false, 100, true);
+        var activeRead = s.Read(104);
+        Assert(activeRead.ActiveEndMonotonic == 112.0, "active timed TimerView exposes ActiveEndMonotonic");
+        var smoothed = HudPresentation.LiveViewForRender(activeRead, 104.25);
+        Assert(smoothed.Mode == TimerMode.Active && smoothed.Remaining.HasValue && Math.Abs(smoothed.Remaining.Value - 7.75) < 0.0001 &&
+               Math.Abs(HudPresentation.DepletionFraction(smoothed) - (7.75 / 12.0)) < 0.0001,
+            "LiveViewForRender smoothly interpolates sub-tick remaining time and depletion fraction");
+        Assert(HudPresentation.LiveViewForRender(activeRead, 113.5).Remaining == 0.0,
+            "LiveViewForRender clamps past-end monotonic timestamps to zero");
+        Assert(HudPresentation.LiveViewForRender(activeRead, double.NaN).Remaining == activeRead.Remaining,
+            "LiveViewForRender ignores non-finite render timestamps");
+        s.Update(30, 6, 12, true, 106);
+        var pausedRead = s.Read(108);
+        Assert(pausedRead.ActiveEndMonotonic is null && HudPresentation.LiveViewForRender(pausedRead, 110).Remaining == 6,
+            "paused TimerView clears ActiveEndMonotonic and stays frozen during render");
+        s.Reset(true);
+        s.SetTownState(true, true);
+        s.Apply(31, 301, Reaction.Orchidium, 12, 12, false, false, 200, true);
+        Assert(s.Read(202).ActiveEndMonotonic is null, "town-suppressed active spike clears ActiveEndMonotonic");
+        s.Reset(true);
+        s.Apply(32, 302, Reaction.Verdanite, null, 12, false, false, 300, false);
+        var unknownTimingRead = s.Read(305);
+        Assert(unknownTimingRead.ActiveEndMonotonic is null && HudPresentation.LiveViewForRender(unknownTimingRead, 310).Remaining is null,
+            "unknown timing leaves ActiveEndMonotonic null");
+        Assert(HudPresentation.ShouldAutoHideHud(true, true, 0, TimerMode.Waiting, false, false),
+            "ShouldAutoHideHud hides idle waiting HUD on non-Alchemist characters");
+        Assert(!HudPresentation.ShouldAutoHideHud(true, true, 1, TimerMode.Waiting, false, false) &&
+               !HudPresentation.ShouldAutoHideHud(true, true, 20, TimerMode.Waiting, false, false) &&
+               !HudPresentation.ShouldAutoHideHud(true, true, null, TimerMode.Waiting, false, false) &&
+               !HudPresentation.ShouldAutoHideHud(true, true, 0, TimerMode.Active, false, false) &&
+               !HudPresentation.ShouldAutoHideHud(true, true, 0, TimerMode.Expired, false, false) &&
+               !HudPresentation.ShouldAutoHideHud(true, true, 0, TimerMode.Waiting, true, false) &&
+               !HudPresentation.ShouldAutoHideHud(true, true, 0, TimerMode.Waiting, false, true) &&
+               !HudPresentation.ShouldAutoHideHud(true, false, 0, TimerMode.Waiting, false, false) &&
+               !HudPresentation.ShouldAutoHideHud(false, true, 0, TimerMode.Waiting, false, false),
+            "ShouldAutoHideHud stays visible for Alchemists, unknown level, active/expired spikes, demo, edit, or disabled flag");
+
         var settings = new Settings
         {
             WarningSeconds = double.NaN,
@@ -117,17 +221,109 @@ internal static class Program
             HudOpacity = 5.0,
             QuickRespikeBar = 99,
             QuickRespikeSlot = -3,
+            QuickRespikeSpellDid = -50,
+            CrimsoniteBar = 40,
+            CrimsoniteSlot = -1,
+            CrimsoniteSpellDid = -10,
+            GildleafBar = -2,
+            GildleafSlot = 99,
+            GildleafSpellDid = -5,
+            CeruleiteBar = 25,
+            CeruleiteSlot = 11,
+            CeruleiteSpellDid = -1,
+            QuickRespikeHotkey = "shift + ctrl + r",
             Theme = (UiTheme)999
         };
         settings.Validate();
         Assert(settings.WarningSeconds == 2 && settings.FontSizePixels == 160 && settings.HudX == .5 && settings.HudY == 0, "invalid settings bounded");
         Assert(settings.HudOpacity == 1.0 && settings.QuickRespikeBar == 20 && settings.QuickRespikeSlot == 0 && settings.Theme == UiTheme.EberronGold,
             "new DH5/UX/theme settings bounded");
+        Assert(settings.QuickRespikeSpellDid == 0 &&
+               settings.CrimsoniteBar == 20 && settings.CrimsoniteSlot == 0 && settings.CrimsoniteSpellDid == 0 &&
+               settings.GildleafBar == 0 && settings.GildleafSlot == 10 && settings.GildleafSpellDid == 0 &&
+               settings.CeruleiteBar == 20 && settings.CeruleiteSlot == 10 && settings.CeruleiteSpellDid == 0 &&
+               settings.QuickRespikeHotkey == "Ctrl+Shift+R",
+            "v1.2.0 primer targets, SpellDid clamping, and hotkey normalization validated");
+        settings.QuickRespikeHotkey = "Ctrl+BadKey";
+        settings.Validate();
+        Assert(settings.QuickRespikeHotkey == "", "invalid QuickRespikeHotkey normalizes to empty");
         var freshDefaults = new Settings();
         Assert(freshDefaults.SuppressAlertsInTown && freshDefaults.ShowDepletionBar && freshDefaults.ShowSpellPointsBar &&
+               freshDefaults.AutoHideWhenNotAlchemist &&
                freshDefaults.HudMode == HudDisplayMode.CompactPill && freshDefaults.Theme == UiTheme.EberronGold &&
-               !freshDefaults.QuickRespikeEnabled && freshDefaults.QuickRespikeBar == 0 && freshDefaults.QuickRespikeSlot == 0,
+               !freshDefaults.QuickRespikeEnabled && freshDefaults.QuickRespikeBar == 0 && freshDefaults.QuickRespikeSlot == 0 &&
+               freshDefaults.QuickRespikeSpellDid == 0 && freshDefaults.QuickRespikeHotkey == "" &&
+               freshDefaults.CrimsoniteBar == 0 && freshDefaults.GildleafBar == 0 && freshDefaults.CeruleiteBar == 0,
             "new gameplay/UX/theme/quick-cast settings default safely");
+
+        // Stance-aware QuickRespikeResolver (disabled, all 3 stances, SpellDid, generic fallback, unconfigured)
+        var disabledCfg = new Settings { QuickRespikeEnabled = false, CeruleiteBar = 2, CeruleiteSlot = 3, QuickRespikeBar = 1, QuickRespikeSlot = 1 };
+        var disabledRes = QuickRespikeResolver.Resolve(disabledCfg, Reaction.Pyrite);
+        Assert(disabledRes.Primer == PrimerColor.None && disabledRes.Bar == 0 && disabledRes.Slot == 0 &&
+               disabledRes.SpellDid == 0 && disabledRes.Source == "disabled" && !QuickRespikeResolver.HasTarget(disabledRes),
+            "QuickRespikeResolver blocks invocation when QuickRespikeEnabled is false");
+
+        var primerCfg = new Settings
+        {
+            QuickRespikeEnabled = true,
+            QuickRespikeBar = 9,
+            QuickRespikeSlot = 9,
+            QuickRespikeSpellDid = 9001,
+            CeruleiteBar = 2,
+            CeruleiteSlot = 4,
+            CeruleiteSpellDid = 2001,
+            GildleafBar = 3,
+            GildleafSlot = 5,
+            CrimsoniteSpellDid = 3001
+        };
+        var pyriteRes = QuickRespikeResolver.Resolve(primerCfg, Reaction.Pyrite);
+        Assert(pyriteRes == (PrimerColor.Ceruleite, 2, 4, 2001, "primer:Ceruleite") && QuickRespikeResolver.HasTarget(pyriteRes),
+            "QuickRespikeResolver maps Pyrite stance to Ceruleite primer target");
+        var orchRes = QuickRespikeResolver.Resolve(primerCfg, Reaction.Orchidium);
+        Assert(orchRes == (PrimerColor.Gildleaf, 3, 5, 0, "primer:Gildleaf") && QuickRespikeResolver.HasTarget(orchRes),
+            "QuickRespikeResolver maps Orchidium stance to Gildleaf hotbar target");
+        var verdRes = QuickRespikeResolver.Resolve(primerCfg, Reaction.Verdanite);
+        Assert(verdRes == (PrimerColor.Crimsonite, 0, 0, 3001, "primer:Crimsonite") && QuickRespikeResolver.HasTarget(verdRes),
+            "QuickRespikeResolver maps Verdanite stance to Crimsonite SpellDid-only target");
+        var anyRes = QuickRespikeResolver.Resolve(primerCfg, Reaction.Any);
+        Assert(anyRes == (PrimerColor.None, 9, 9, 9001, "generic") && QuickRespikeResolver.HasTarget(anyRes),
+            "QuickRespikeResolver falls back to generic target when stance is Any");
+
+        var genericFallbackCfg = new Settings
+        {
+            QuickRespikeEnabled = true,
+            CeruleiteBar = 2,
+            CeruleiteSlot = 0, // incomplete hotbar pair must not match
+            QuickRespikeSpellDid = 7777
+        };
+        var fallbackRes = QuickRespikeResolver.Resolve(genericFallbackCfg, Reaction.Pyrite);
+        Assert(fallbackRes == (PrimerColor.None, 0, 0, 7777, "generic"),
+            "QuickRespikeResolver ignores incomplete per-primer hotbar and falls back to generic SpellDid");
+
+        var unconfiguredRes = QuickRespikeResolver.Resolve(new Settings { QuickRespikeEnabled = true }, Reaction.Pyrite);
+        Assert(unconfiguredRes == (PrimerColor.None, 0, 0, 0, "unconfigured") && !QuickRespikeResolver.HasTarget(unconfiguredRes),
+            "QuickRespikeResolver reports unconfigured when enabled without any target");
+
+        // HotkeyChord parsing, normalization & matching
+        Assert(HotkeyChord.Normalize("ctrl + shift + r") == "Ctrl+Shift+R" &&
+               HotkeyChord.Normalize("SHIFT+CONTROL+r") == "Ctrl+Shift+R" &&
+               HotkeyChord.Normalize("alt+f1") == "Alt+F1" &&
+               HotkeyChord.Normalize("r") == "R" &&
+               HotkeyChord.Normalize("numpad5") == "Num5" &&
+               HotkeyChord.Normalize("  ") == "" &&
+               HotkeyChord.Normalize("none") == "" &&
+               HotkeyChord.Normalize("off") == "",
+            "HotkeyChord normalizes valid chords and off tokens");
+        Assert(HotkeyChord.TryParse("Ctrl+Shift+R", out var chord) &&
+               chord.Ctrl && !chord.Alt && chord.Shift && chord.Key == "R" && chord.VirtualKey == 'R' &&
+               chord.Matches(true, false, true, "r") &&
+               chord.MatchesVirtualKey(true, false, true, 'R') &&
+               !chord.Matches(false, false, false, "R") &&
+               !chord.Matches(true, true, true, "R") &&
+               !chord.Matches(true, false, true, "T"),
+            "HotkeyChord matches exact modifiers and key/virtual-key");
+        foreach (string badChord in new[] { "", "Ctrl", "Ctrl+Shift", "Ctrl++R", "Ctrl+", "+R", "Ctrl+Ctrl+R", "Ctrl+R+T", "UnknownKey" })
+            Assert(!HotkeyChord.TryParse(badChord, out _), "HotkeyChord rejects malformed chord: " + badChord);
 
         // All 3 DDO x Material Design 3 palettes & parser checks
         Assert(Enum.GetValues<UiTheme>().Length == 3, "exactly three DDO Material Dark themes defined");
@@ -184,6 +380,102 @@ internal static class Program
                    reloaded.HudMode == HudDisplayMode.RadialDonut && Math.Abs(reloaded.HudOpacity - 0.65) < 0.001 &&
                    reloaded.QuickRespikeEnabled && reloaded.QuickRespikeBar == 4 && reloaded.QuickRespikeSlot == 7,
                 "new settings survive save and reload");
+
+            // Hardened SettingsStore: PID .tmp cleanup, .corrupt quarantine (with PID fallback), and per-character isolation
+            Assert(Directory.GetFiles(temp, "*.tmp", SearchOption.AllDirectories).Length == 0,
+                "atomic save leaves no orphaned .tmp files");
+            var badSave = reloaded.Copy();
+            badSave.EffectMappings[999] = (Reaction)999;
+            bool threwOnBadMapping = false;
+            try { store.Save(badSave); }
+            catch (InvalidDataException) { threwOnBadMapping = true; }
+            Assert(threwOnBadMapping && Directory.GetFiles(temp, "*.tmp", SearchOption.AllDirectories).Length == 0 &&
+                   store.Load().QuickRespikeBar == 4,
+                "failed save cleans up cleanly and preserves previous valid config");
+
+            var warnings = new List<string>();
+            var hardenedStore = new SettingsStore(Path.Combine(temp, "hardened"), msg => warnings.Add(msg));
+            File.WriteAllText(hardenedStore.ConfigPath, "{ malformed json 1");
+            var recovered1 = hardenedStore.Load();
+            string primaryCorrupt = hardenedStore.ConfigPath + ".corrupt";
+            Assert(recovered1.FontSizePixels == 28 && warnings.Count == 1 &&
+                   File.Exists(primaryCorrupt) && File.ReadAllText(primaryCorrupt) == "{ malformed json 1" &&
+                   !File.Exists(hardenedStore.ConfigPath),
+                "malformed JSON is moved to .corrupt with warning instead of overwritten");
+
+            File.WriteAllText(hardenedStore.ConfigPath, "{ malformed json 2");
+            var recovered2 = hardenedStore.Load();
+            string pidCorrupt = $"{hardenedStore.ConfigPath}.{Environment.ProcessId}.corrupt";
+            Assert(recovered2.FontSizePixels == 28 && warnings.Count == 2 &&
+                   File.Exists(primaryCorrupt) && File.ReadAllText(primaryCorrupt) == "{ malformed json 1" &&
+                   File.Exists(pidCorrupt) && File.ReadAllText(pidCorrupt) == "{ malformed json 2" &&
+                   !File.Exists(hardenedStore.ConfigPath),
+                "second malformed JSON uses PID .corrupt fallback without clobbering prior .corrupt");
+
+            // Per-character key sanitization & profile isolation with shared Theme sync
+            Assert(SettingsStore.BuildCharacterKey("Thelanis", "Alchman") == "Thelanis_Alchman" &&
+                   SettingsStore.BuildCharacterKey("", "Alchman") == "default_Alchman" &&
+                   SettingsStore.BuildCharacterKey("Thelanis", "   ") == "" &&
+                   SettingsStore.BuildCharacterKey("Thelanis", "CON") == "Thelanis__CON",
+                "BuildCharacterKey handles normal names, missing server, empty char, and Windows reserved names");
+            string sanitizedTraversal = SettingsStore.BuildCharacterKey("../evil", "Dr. Boom/\\:*?");
+            Assert(!sanitizedTraversal.Contains("..") && !sanitizedTraversal.Contains('/') && !sanitizedTraversal.Contains('\\') &&
+                   !sanitizedTraversal.Contains(':') && sanitizedTraversal == "evil_Dr_Boom",
+                "BuildCharacterKey strips path traversal and invalid filename characters");
+
+            var charStore = new SettingsStore(Path.Combine(temp, "chars"), msg => warnings.Add(msg));
+            var sharedSeed = new Settings { FontSizePixels = 34, Theme = UiTheme.CannithArcane, QuickRespikeBar = 2 };
+            charStore.Save(sharedSeed);
+
+            var alice = charStore.LoadForCharacter("Thelanis", "Alice");
+            Assert(alice.FontSizePixels == 34 && alice.Theme == UiTheme.CannithArcane && alice.QuickRespikeBar == 2 &&
+                   File.Exists(charStore.CharacterConfigPath("Thelanis", "Alice")),
+                "new character profile seeds from shared reaction-timer.json");
+
+            alice.FontSizePixels = 42;
+            alice.CrimsoniteBar = 3;
+            alice.CrimsoniteSlot = 5;
+            alice.CrimsoniteSpellDid = 1234;
+            alice.QuickRespikeHotkey = "alt + f1";
+            alice.EffectMappings[77] = Reaction.Orchidium;
+            charStore.SaveForCharacter("Thelanis", "Alice", alice);
+
+            var sharedAfterAlice = charStore.Load();
+            Assert(sharedAfterAlice.FontSizePixels == 34 && sharedAfterAlice.CrimsoniteBar == 0 &&
+                   sharedAfterAlice.EffectMappings.Count == 0 && sharedAfterAlice.Theme == UiTheme.CannithArcane,
+                "SaveForCharacter isolates per-character layout/bars/spells/mappings from shared config");
+
+            var bob = charStore.LoadForCharacter("Thelanis", "Bob");
+            Assert(bob.FontSizePixels == 34 && bob.CrimsoniteBar == 0 && bob.EffectMappings.Count == 0 &&
+                   bob.Theme == UiTheme.CannithArcane,
+                "second character seeds cleanly from shared config without inheriting Alice's overrides");
+
+            bob.FontSizePixels = 20;
+            bob.GildleafBar = 6;
+            bob.GildleafSlot = 2;
+            bob.Theme = UiTheme.FeywildTwilight;
+            charStore.SaveForCharacter("Thelanis", "Bob", bob);
+
+            var sharedAfterBob = charStore.Load();
+            Assert(sharedAfterBob.Theme == UiTheme.FeywildTwilight && sharedAfterBob.FontSizePixels == 34 &&
+                   sharedAfterBob.GildleafBar == 0,
+                "SaveForCharacter updates shared Theme when changed without clobbering shared layout/bars");
+
+            var aliceReloaded = charStore.LoadForCharacter("Thelanis", "Alice");
+            Assert(aliceReloaded.FontSizePixels == 42 && aliceReloaded.CrimsoniteBar == 3 &&
+                   aliceReloaded.CrimsoniteSlot == 5 && aliceReloaded.CrimsoniteSpellDid == 1234 &&
+                   aliceReloaded.QuickRespikeHotkey == "Alt+F1" &&
+                   aliceReloaded.EffectMappings[77] == Reaction.Orchidium &&
+                   aliceReloaded.Theme == UiTheme.FeywildTwilight,
+                "LoadForCharacter keeps per-character state isolated while syncing updated shared Theme");
+
+            string bobPath = charStore.CharacterConfigPath("Thelanis", "Bob");
+            File.WriteAllText(bobPath, "{ corrupt bob profile");
+            int warnBeforeBob = warnings.Count;
+            var bobRecovered = charStore.LoadForCharacter("Thelanis", "Bob");
+            Assert(bobRecovered.FontSizePixels == 34 && bobRecovered.Theme == UiTheme.FeywildTwilight &&
+                   warnings.Count == warnBeforeBob + 1 && File.Exists(bobPath + ".corrupt") && !File.Exists(bobPath),
+                "corrupt per-character profile is quarantined to .corrupt and falls back to shared settings");
         }
         finally { Directory.Delete(temp, true); }
         var monitor = new Rectangle(-1920, 0, 1920, 1080);

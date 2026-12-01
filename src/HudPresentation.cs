@@ -60,6 +60,20 @@ internal static class HudPresentation
         return Math.Clamp(warningSeconds / view.Duration, 0, 1);
     }
 
+    public static bool ShouldAutoHideHud(bool hudEnabled, bool autoHideWhenNotAlchemist,
+        int? alchemistLevel, TimerMode mode, bool demo, bool editing) =>
+        hudEnabled && autoHideWhenNotAlchemist && !demo && !editing &&
+        alchemistLevel is 0 && mode == TimerMode.Waiting;
+
+    public static TimerView LiveViewForRender(TimerView view, double renderNow)
+    {
+        if (view.Mode != TimerMode.Active || !view.ActiveEndMonotonic.HasValue || !double.IsFinite(renderNow))
+            return view;
+        double end = view.ActiveEndMonotonic.Value;
+        if (!double.IsFinite(end)) return view;
+        return view with { Remaining = Math.Max(0.0, end - renderNow) };
+    }
+
     public static Point Position(Rectangle screen, Size window, double x, double y) => new(
         screen.Left + (int)Math.Round(Math.Clamp(x, 0, 1) * Math.Max(0, screen.Width - window.Width)),
         screen.Top + (int)Math.Round(Math.Clamp(y, 0, 1) * Math.Max(0, screen.Height - window.Height)));

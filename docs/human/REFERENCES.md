@@ -6,7 +6,8 @@
 | --- | --- | --- |
 | Dungeon Helper 4 & FAQ | [dungeonhelper.com](https://dungeonhelper.com/) | Host requirements & troubleshooting |
 | Dungeon Helper 5 Beta | [beta.dungeonhelper.com](https://beta.dungeonhelper.com/) | DH 5 architecture, `Install from zip`, trust model |
-| DH 5 SDK `5.3.0` docs | [sdk.dungeonhelper.com/5.3.0](http://sdk.dungeonhelper.com/5.3.0/) | `IPlugin`, `IDdoGameDataProvider`, `IActiveEffect.Expiration`, `InvokeHotbar`, `ImGuiNET` |
+| DH 5 SDK `5.3.0` docs | [sdk.dungeonhelper.com/5.3.0](http://sdk.dungeonhelper.com/5.3.0/) | `IPlugin`, `IDdoGameDataProvider`, `IObject.UpdateProperties`, `IActiveEffect.Expiration`, `GetHotbarMap`, `GetSpellbooks`, `InvokeHotbar`, `InvokeAction`, `Spell_Modifier2Flags`, `ImGuiNET` |
+| DDO Alchemist Engine Properties | `src/ReactionMatcher.cs` (`AlchemistPropertyIds`) | `0x1000BBE1` (`CharacterAlchemistLevel`), `0x1000BD99..0x1000BD9B` (Verdanite/Orchidium/Pyrite stance booleans), `0x1000BEE5` (`CharacterMostRecentSpellColor`), `0x1000BD96..0x1000BD98` (primer counts) |
 | Windows Capture Exclusion | [SetWindowDisplayAffinity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity) | `WDA_EXCLUDEFROMCAPTURE` (`0x11`) on DH 4 |
 | Layered HUD Drawing | [UpdateLayeredWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatelayeredwindow) | Premultiplied-alpha DIB rendering on DH 4 |
 

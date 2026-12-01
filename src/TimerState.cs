@@ -11,6 +11,7 @@ internal sealed record TimerView(TimerMode Mode, Reaction Reaction, double? Rema
 {
     public Reaction BaseStance { get; init; } = Reaction.Any;
     public bool InTown { get; init; }
+    public double? ActiveEndMonotonic { get; init; }
 }
 
 // Pure state machine. All times are monotonic seconds, supplied by the caller.
@@ -104,7 +105,11 @@ internal sealed class TimerState
                             : "Reaction Spike";
             return new TimerView(paused ? TimerMode.Paused : TimerMode.Active, current.Reaction,
                 remaining, current.Duration, current.Estimated, _alarm, detail)
-            { BaseStance = _baseStance, InTown = _inTown };
+            {
+                BaseStance = _baseStance,
+                InTown = _inTown,
+                ActiveEndMonotonic = (!paused && current.Frozen.HasValue) ? current.End : null
+            };
         }
         if (townSuppressed)
         {

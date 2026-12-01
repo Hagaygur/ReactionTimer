@@ -647,9 +647,20 @@ internal static class Program
                 await Task.Delay(10);
             var tickMethod = engineType.GetMethod("TickAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
-            // Force next scan & await TickAsync
+            // Force next scan & await TickAsync (with Wave 1 concurrency barrier: InTownAsync awaits GetCurrentCharacterAsync start!)
+            mockState.VerifyWave1Concurrency = true;
             engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
             await (Task)tickMethod.Invoke(engine, null)!;
+            Require(mockState.Wave1RanConcurrently,
+                "Wave 1 launched InTownAsync() and GetCurrentCharacterAsync() concurrently before awaiting");
+
+            uint[] expectedHydrationIds =
+            {
+                0x1000BBE1u, 0x1000BD99u, 0x1000BD9Au, 0x1000BD9Bu,
+                0x1000BEE5u, 0x1000BD96u, 0x1000BD97u, 0x1000BD98u
+            };
+            Require(expectedHydrationIds.All(id => mockState.HydratedPropertyIds.Contains(id)),
+                $"Wave 2 hydrated all 8 AlchemistPropertyIds via me.UpdateProperties ({mockState.HydratedPropertyIds.Count} IDs)");
 
             var snap = engineType.GetMethod("Snapshot", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
             var view = snap.GetType().GetProperty("View")!.GetValue(snap)!;
@@ -659,6 +670,10 @@ internal static class Program
             double? remaining = (double?)view.GetType().GetProperty("Remaining")!.GetValue(view);
             int? spCur = (int?)snap.GetType().GetProperty("SpellPointsCurrent")!.GetValue(snap);
             int? spMax = (int?)snap.GetType().GetProperty("SpellPointsMax")!.GetValue(snap);
+            int? alchLv = (int?)snap.GetType().GetProperty("AlchemistLevel")!.GetValue(snap);
+            string engineStance = snap.GetType().GetProperty("EngineStance")!.GetValue(snap)!.ToString()!;
+            string mostRecentPrimer = snap.GetType().GetProperty("MostRecentPrimer")!.GetValue(snap)!.ToString()!;
+            string? predictedNextSpike = snap.GetType().GetProperty("PredictedNextSpike")!.GetValue(snap)?.ToString();
 
             string detail = view.GetType().GetProperty("Detail")!.GetValue(view)?.ToString() ?? "";
             string logPath = Path.Combine(pluginFolder, "reaction-timer.log");
@@ -667,16 +682,39 @@ internal static class Program
                 $"Async scan detected active Pyrite spike ({remaining:0.0}s remaining via Expiration; got mode={mode}, reaction={reaction}, base={baseStance}, detail='{detail}', sp={spCur}/{spMax}, log='{logText}')");
             Require(baseStance == "Pyrite", "Async scan detected persistent Pyrite Reaction base stance");
             Require(spCur == 1200 && spMax == 2000, "Async scan captured live Spell Points (1200/2000)");
+            Require(alchLv == 20 && engineStance == "Pyrite" && mostRecentPrimer == "Crimsonite" && predictedNextSpike == "Orchidium",
+                $"Hydrated Alchemist snapshot populated (AlchLv={alchLv}, EngineStance={engineStance}, LastPrimer={mostRecentPrimer}, NextSpike={predictedNextSpike})");
 
-            // Test /alch chat commands
+            // Verify per-character profile created on first character scan
+            string char1ConfigPath = Path.Combine(pluginFolder, "characters", "Cormyr_TestAlch.json");
+            Require(File.Exists(char1ConfigPath), "Per-character profile created at characters/Cormyr_TestAlch.json");
+
+            // Verify lock-free ReadSettingsSnapshot returns published settings immediately
+            var readSnapMethod = engineType.GetMethod("ReadSettingsSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            object pubSettings1 = readSnapMethod.Invoke(engine, null)!;
+            Require(pubSettings1 is not null, "Lock-free ReadSettingsSnapshot() returned published Settings instance");
+
+            // Test /alch chat commands (including status telemetry & /alch autohide)
             await InvokeChatAsync(mockState, sdkAsm, "status");
-            Require(mockState.PrintedLines.Any(l => l.Contains("PYRITE", StringComparison.OrdinalIgnoreCase)),
-                "/alch status printed current Pyrite state");
+            Require(mockState.PrintedLines.Any(l =>
+                    l.Contains("PYRITE", StringComparison.OrdinalIgnoreCase) &&
+                    l.Contains("Alch Lv: 20", StringComparison.OrdinalIgnoreCase) &&
+                    l.Contains("Next Spike: Orchidium", StringComparison.OrdinalIgnoreCase)),
+                "/alch status printed Pyrite state, Alch Lv, and predicted next spike");
+
+            await InvokeChatAsync(mockState, sdkAsm, "autohide off");
+            var settingsAfterAutoHide = readSnapMethod.Invoke(engine, null)!;
+            Require((bool)settingsAfterAutoHide.GetType().GetProperty("AutoHideWhenNotAlchemist")!.GetValue(settingsAfterAutoHide)! == false,
+                "/alch autohide off disabled AutoHideWhenNotAlchemist");
+            await InvokeChatAsync(mockState, sdkAsm, "autohide on");
+            settingsAfterAutoHide = readSnapMethod.Invoke(engine, null)!;
+            Require((bool)settingsAfterAutoHide.GetType().GetProperty("AutoHideWhenNotAlchemist")!.GetValue(settingsAfterAutoHide)! == true,
+                "/alch autohide on re-enabled AutoHideWhenNotAlchemist");
 
             await InvokeChatAsync(mockState, sdkAsm, "warn 3.5");
             var settingsAfterWarn = engineType.GetMethod("GetSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
             Require(Math.Abs((double)settingsAfterWarn.GetType().GetProperty("WarningSeconds")!.GetValue(settingsAfterWarn)! - 3.5) < 0.001,
-                "/alch warn 3.5 persisted WarningSeconds");
+                "/alch warn 3.5 persisted WarningSeconds in memory");
 
             await InvokeChatAsync(mockState, sdkAsm, "hud donut");
             var settingsAfterHud = engineType.GetMethod("GetSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
@@ -692,18 +730,90 @@ internal static class Program
                     $"/alch theme {cmdArg} persisted {expectedTheme}");
             }
 
-            // Default Quick Re-Spike (bar=0, slot=0) must NOT invoke hotbar until configured
+            // Default Quick Re-Spike (bar=0, slot=0, did=0) must NOT invoke hotbar or action until configured
             await InvokeChatAsync(mockState, sdkAsm, "respike");
-            Require(mockState.LastHotbarInvoke is null, "Unconfigured default Quick Re-Spike (0,0) safely declined InvokeHotbar");
+            Require(mockState.LastHotbarInvoke is null && mockState.LastActionInvoke is null,
+                "Unconfigured default Quick Re-Spike safely declined InvokeHotbar/InvokeAction");
 
-            // Enable Quick Re-Spike and test /alch respike -> InvokeHotbar(1, 4, null)
+            // Test ScanForPrimerSpells() across hotbars (2-hop Usage_Usable_m_didAction, ItemIid/ShortcutType==18 exclusion, name fallback) and spellbook (2-hop Spell_Master)
+            const int expectedOuterCrimsoniteDid = 0x70032B37;
+            const int expectedOuterCeruleiteDid = 0x70032B30;
+            var scanMethod = engineType.GetMethod("ScanForPrimerSpells", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            object primerScan = scanMethod.Invoke(engine, null)!;
+            object? detRed = primerScan.GetType().GetProperty("Crimsonite")!.GetValue(primerScan);
+            object? detYel = primerScan.GetType().GetProperty("Gildleaf")!.GetValue(primerScan);
+            object? detBlu = primerScan.GetType().GetProperty("Ceruleite")!.GetValue(primerScan);
+            Require(detRed is not null &&
+                    (int)detRed.GetType().GetProperty("SpellDid")!.GetValue(detRed)! == expectedOuterCrimsoniteDid &&
+                    (string)detRed.GetType().GetProperty("SpellName")!.GetValue(detRed)! == "Vial of Venom" &&
+                    detYel is not null &&
+                    (int)detYel.GetType().GetProperty("Bar")!.GetValue(detYel)! == 3 &&
+                    (int)detYel.GetType().GetProperty("Slot")!.GetValue(detYel)! == 5 &&
+                    detBlu is not null &&
+                    (int)detBlu.GetType().GetProperty("Bar")!.GetValue(detBlu)! == 3 &&
+                    (int)detBlu.GetType().GetProperty("Slot")!.GetValue(detBlu)! == 4 &&
+                    (int)detBlu.GetType().GetProperty("SpellDid")!.GetValue(detBlu)! == expectedOuterCeruleiteDid &&
+                    (string)detBlu.GetType().GetProperty("SpellName")!.GetValue(detBlu)! == "Stiffen Skin",
+                "ScanForPrimerSpells resolved 2-hop Spell_Master (0x70032B37->0x70032B52) & Usage_Usable_m_didAction while excluding hotbar ItemIid!=0 and ShortcutType==18");
+
+            // Configure stance-aware 3-primer Quick Re-Spike (Ceruleite B3S4, Gildleaf B3S5, Crimsonite outer SpellDid 0x70032B37) + Hotkey Ctrl+Shift+R
             settingsAfterHud = engineType.GetMethod("GetSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
             settingsAfterHud.GetType().GetProperty("QuickRespikeEnabled")!.SetValue(settingsAfterHud, true);
-            settingsAfterHud.GetType().GetProperty("QuickRespikeBar")!.SetValue(settingsAfterHud, 2);
-            settingsAfterHud.GetType().GetProperty("QuickRespikeSlot")!.SetValue(settingsAfterHud, 5);
+            settingsAfterHud.GetType().GetProperty("CeruleiteBar")!.SetValue(settingsAfterHud, 3);
+            settingsAfterHud.GetType().GetProperty("CeruleiteSlot")!.SetValue(settingsAfterHud, 4);
+            settingsAfterHud.GetType().GetProperty("GildleafBar")!.SetValue(settingsAfterHud, 3);
+            settingsAfterHud.GetType().GetProperty("GildleafSlot")!.SetValue(settingsAfterHud, 5);
+            settingsAfterHud.GetType().GetProperty("CrimsoniteSpellDid")!.SetValue(settingsAfterHud, expectedOuterCrimsoniteDid);
+            settingsAfterHud.GetType().GetProperty("QuickRespikeHotkey")!.SetValue(settingsAfterHud, "Ctrl+Shift+R");
             engineType.GetMethod("SaveSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, new[] { settingsAfterHud });
+
+            // 1. Pyrite stance -> Ceruleite hotbar (0-based 2, 3)
+            mockState.LastHotbarInvoke = null;
+            mockState.LastActionInvoke = null;
             await InvokeChatAsync(mockState, sdkAsm, "respike");
-            Require(mockState.LastHotbarInvoke == (1u, 4u), "/alch respike invoked 0-based hotbar (bar 1, slot 4)");
+            Require(mockState.LastHotbarInvoke == (2u, 3u), "Pyrite stance Quick Re-Spike invoked Ceruleite hotbar (bar 2, slot 3)");
+
+            // 2. Orchidium stance (via authoritative engine property overriding string-matched Pyrite) -> Gildleaf hotbar (0-based 2, 4)
+            mockState.EngineOrange = false;
+            mockState.EnginePurple = true;
+            mockState.EngineGreen = false;
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+            var orchSnap = engineType.GetMethod("Snapshot", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
+            var orchView = orchSnap.GetType().GetProperty("View")!.GetValue(orchSnap)!;
+            Require(orchView.GetType().GetProperty("BaseStance")!.GetValue(orchView)!.ToString() == "Orchidium",
+                "Authoritative engine stance (Orchidium) overrode string-matched base stance");
+            mockState.LastHotbarInvoke = null;
+            await InvokeChatAsync(mockState, sdkAsm, "respike");
+            Require(mockState.LastHotbarInvoke == (2u, 4u), "Orchidium stance Quick Re-Spike invoked Gildleaf hotbar (bar 2, slot 4)");
+
+            // 3. Verdanite stance -> Crimsonite outer selector spell DID via InvokeAction(0x70032B37, 0x100001)
+            mockState.EngineOrange = false;
+            mockState.EnginePurple = false;
+            mockState.EngineGreen = true;
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+            mockState.LastHotbarInvoke = null;
+            mockState.LastActionInvoke = null;
+            await InvokeChatAsync(mockState, sdkAsm, "respike");
+            Require(mockState.LastActionInvoke == ((uint)expectedOuterCrimsoniteDid, 0x100001UL),
+                "Verdanite stance Quick Re-Spike invoked outer selector Crimsonite Spell DID 0x70032B37 via InvokeAction");
+
+            // Test KeyDown/KeyUp rising-edge hotkey dispatch, Win+Key/KeyUp rejection, and capture suppression
+            Require(mockState.KeyDownHandler is not null && mockState.KeyUpHandler is not null,
+                "Engine subscribed to KeyDown and KeyUp for QuickRespikeHotkey");
+            mockState.ActionInvokeCount = 0;
+            await InvokeKeyAsync(mockState.KeyDownHandler!, sdkAsm, 0x52, ctrl: true, shift: true, alt: false, win: true, isDown: true);
+            await InvokeKeyAsync(mockState.KeyDownHandler!, sdkAsm, 0x52, ctrl: true, shift: true, alt: false, win: false, isDown: false);
+            Require(mockState.ActionInvokeCount == 0, "Hotkey KeyDown rejected Win+Key chord and KeyUp-flagged event");
+            await InvokeKeyAsync(mockState.KeyDownHandler!, sdkAsm, 0x52, ctrl: true, shift: true, alt: false, win: false, isDown: true);
+            await InvokeKeyAsync(mockState.KeyDownHandler!, sdkAsm, 0x52, ctrl: true, shift: true, alt: false, win: false, isDown: true); // repeat ignored
+            Require(mockState.ActionInvokeCount == 1, "Hotkey KeyDown fired once on rising edge and ignored key repeat");
+            await InvokeKeyAsync(mockState.KeyUpHandler!, sdkAsm, 0x52, ctrl: true, shift: true, alt: false, win: false, isDown: false);
+            engineType.GetField("HotkeyCaptureActive", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, true);
+            await InvokeKeyAsync(mockState.KeyDownHandler!, sdkAsm, 0x52, ctrl: true, shift: true, alt: false, win: false, isDown: true);
+            Require(mockState.ActionInvokeCount == 1, "Hotkey dispatch suppressed while HotkeyCaptureActive is true");
+            engineType.GetField("HotkeyCaptureActive", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, false);
 
             // Test InTownAsync() == true suppression
             mockState.InTown = true;
@@ -717,14 +827,100 @@ internal static class Program
                     (long)townView.GetType().GetProperty("Alarm")!.GetValue(townView)! == 0L,
                 "InTownAsync() == true suppressed expiry alarm and entered calm town-paused state");
 
+            // Test character swap to sparse non-Alchemist (0x1000BBE1 omitted on live hydrated entity -> AlchemistLevel==0)
+            mockState.CharacterId = 0x100002UL;
+            mockState.EntityName = ""; // force Wave 2 concurrent GetCurrentCharacterNameAsync fallback
+            mockState.CharacterName = "AltBard";
+            mockState.OmitAlchemistLevelProperty = true; // real DDO sparse property table omits 0x1000BBE1 for non-Alchemists
+            mockState.EngineOrange = false;
+            mockState.EnginePurple = false;
+            mockState.EngineGreen = false;
+            mockState.InTown = false;
+            mockState.ActiveSpikePresent = false;
+            mockState.IncludeBaseStanceEffect = false;
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+
+            var bardSnap = engineType.GetMethod("Snapshot", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
+            var bardView = bardSnap.GetType().GetProperty("View")!.GetValue(bardSnap)!;
+            int? bardAlchLv = (int?)bardSnap.GetType().GetProperty("AlchemistLevel")!.GetValue(bardSnap);
+            string bardMode = bardView.GetType().GetProperty("Mode")!.GetValue(bardView)!.ToString()!;
+            Require(bardAlchLv == 0 && bardMode == "Waiting",
+                $"Sparse non-Alchemist (0x1000BBE1 omitted after clean hydration) resolved to AlchLv={bardAlchLv}, Mode={bardMode}");
+
+            var presType = pluginAsm.GetType("VoK.ReactionTimer.HudPresentation")!;
+            var shouldAutoHide = presType.GetMethod("ShouldAutoHideHud", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+            var modeEnumType = pluginAsm.GetType("VoK.ReactionTimer.TimerMode")!;
+            bool hideIdleNonAlch = (bool)shouldAutoHide.Invoke(null, new object?[] { true, true, bardAlchLv, Enum.Parse(modeEnumType, "Waiting"), false, false })!;
+            bool showActiveNonAlch = (bool)shouldAutoHide.Invoke(null, new object?[] { true, true, bardAlchLv, Enum.Parse(modeEnumType, "Active"), false, false })!;
+            bool showIdleAlch = (bool)shouldAutoHide.Invoke(null, new object?[] { true, true, 1, Enum.Parse(modeEnumType, "Waiting"), false, false })!;
+            Require(hideIdleNonAlch && !showActiveNonAlch && !showIdleAlch,
+                "AutoHideWhenNotAlchemist hides idle HUD when sparse 0x1000BBE1 resolves to 0 and shows when >=1 or Active");
+
+            // Failed hydration must leave AlchemistLevel == null (never auto-hide prematurely on transient SDK failure)
+            mockState.ThrowOnUpdateProperties = true;
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+            var failedHydrateSnap = engineType.GetMethod("Snapshot", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
+            int? failedAlchLv = (int?)failedHydrateSnap.GetType().GetProperty("AlchemistLevel")!.GetValue(failedHydrateSnap);
+            Require(failedAlchLv is null, "Failed UpdateProperties hydration keeps AlchemistLevel null (never auto-hides prematurely)");
+            mockState.ThrowOnUpdateProperties = false;
+
+            // Prior character's pending save was flushed before switching to AltBard
+            using (var char1Doc = JsonDocument.Parse(File.ReadAllText(char1ConfigPath)))
+            {
+                Require(char1Doc.RootElement.GetProperty("CrimsoniteSpellDid").GetInt32() == expectedOuterCrimsoniteDid,
+                    "Pending save flushed to characters/Cormyr_TestAlch.json on character swap");
+            }
+            string char2ConfigPath = Path.Combine(pluginFolder, "characters", "Cormyr_AltBard.json");
+            Require(File.Exists(char2ConfigPath), "Second character profile created at characters/Cormyr_AltBard.json");
+
             // Test ResetUi() and ClientFrameStep()
             iPluginType.GetMethod("ClientFrameStep")!.Invoke(plugin, null);
             bool resetOk = (bool)iPluginType.GetMethod("ResetUi")!.Invoke(plugin, null)!;
             Require(resetOk, "ResetUi() returned true");
 
-            // Test Dispose()
+            // Queue debounced save on AltBard, then log out -> verify AltBard flushed AND shared root reloaded without profile bleed
+            var bardSettings = engineType.GetMethod("GetSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
+            bardSettings.GetType().GetProperty("WarningSeconds")!.SetValue(bardSettings, 4.2);
+            bardSettings.GetType().GetProperty("HudOpacity")!.SetValue(bardSettings, 0.65);
+            engineType.GetMethod("SaveSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, new[] { bardSettings });
+
+            mockState.CharacterId = 0UL; // logout to character select
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+
+            using (var char2Doc = JsonDocument.Parse(File.ReadAllText(char2ConfigPath)))
+            {
+                double savedWarn = char2Doc.RootElement.GetProperty("WarningSeconds").GetDouble();
+                Require(Math.Abs(savedWarn - 4.2) < 0.001,
+                    $"Logout synchronously flushed pending save to characters/Cormyr_AltBard.json (WarningSeconds={savedWarn:0.0})");
+            }
+
+            var postLogoutSettings = readSnapMethod.Invoke(engine, null)!;
+            double postLogoutWarn = (double)postLogoutSettings.GetType().GetProperty("WarningSeconds")!.GetValue(postLogoutSettings)!;
+            double postLogoutOpacity = (double)postLogoutSettings.GetType().GetProperty("HudOpacity")!.GetValue(postLogoutSettings)!;
+            string postLogoutKey = (string)engineType.GetProperty("ActiveCharacterKey", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(engine)!;
+            Require(string.IsNullOrEmpty(postLogoutKey) && Math.Abs(postLogoutWarn - 2.0) < 0.001 && Math.Abs(postLogoutOpacity - 0.90) < 0.001,
+                $"Logout reloaded shared root profile (ActiveCharacterKey='{postLogoutKey}', WarningSeconds={postLogoutWarn:0.0}, HudOpacity={postLogoutOpacity:0.00})");
+
+            // Save a root setting at character select and immediately Dispose() -> verify Dispose() flushes root without AltBard bleed
+            var rootEdit = engineType.GetMethod("GetSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
+            rootEdit.GetType().GetProperty("RespikeAlertSeconds")!.SetValue(rootEdit, 7);
+            engineType.GetMethod("SaveSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, new[] { rootEdit });
+
             iPluginType.GetMethod("Dispose")!.Invoke(plugin, null);
             Require(mockState.ChatRemoved, "Dispose() cleanly unregistered /alch command and stopped worker");
+
+            string rootConfigPath = Path.Combine(pluginFolder, "reaction-timer.json");
+            using (var rootDoc = JsonDocument.Parse(File.ReadAllText(rootConfigPath)))
+            {
+                int rootAlert = rootDoc.RootElement.GetProperty("RespikeAlertSeconds").GetInt32();
+                double rootWarn = rootDoc.RootElement.GetProperty("WarningSeconds").GetDouble();
+                int rootRedDid = rootDoc.RootElement.GetProperty("CrimsoniteSpellDid").GetInt32();
+                Require(rootAlert == 7 && Math.Abs(rootWarn - 2.0) < 0.001 && rootRedDid == 0,
+                    $"Dispose() flushed root reaction-timer.json cleanly without character bleed (Alert={rootAlert}, Warn={rootWarn:0.0}, RedDid={rootRedDid})");
+            }
 
             // 5. Verify zero-jitter tabular active countdown layout in Dh5ReactionTimerUi across 12.0 -> 0.1
             VerifyZeroJitterHudLayout(pluginAsm);
@@ -878,6 +1074,22 @@ internal static class Program
         Require(long120 == long100 && long120.X > baselinePill.X,
             $"DH 5 >=100s 3-column countdown preserves 0 px jitter across 120.0 -> 100.1 ({long120.X}x{long120.Y})");
 
+        // Verify RenderHeaderStrip fixed badge column width & LiveViewForRender 60-240 FPS smooth depletion interpolation
+        var computeHeaderCol = uiType.GetMethod("ComputeHeaderBadgeColumnWidth", staticFlags)!;
+        float headerColW = (float)computeHeaderCol.Invoke(null, new object[] { metrics, measureAtFont })!;
+        Require(headerColW >= baselinePill.X - 60f && headerColW > 0f,
+            $"DH 5 RenderHeaderStrip fixed badge column ({headerColW:0}px) eliminates SameLine proportional-digit twitch");
+
+        var liveForRender = presType.GetMethod("LiveViewForRender", staticFlags)!;
+        object activeWithEnd = Activator.CreateInstance(viewType, activeMode, pyrite, 10.0d, 12d, false, 1L, "Reaction Spike")!;
+        viewType.GetProperty("ActiveEndMonotonic")!.SetValue(activeWithEnd, 110.0d);
+        object frameA = liveForRender.Invoke(null, new object[] { activeWithEnd, 100.016d })!;
+        object frameB = liveForRender.Invoke(null, new object[] { activeWithEnd, 100.032d })!;
+        double remA = ((double?)viewType.GetProperty("Remaining")!.GetValue(frameA))!.Value;
+        double remB = ((double?)viewType.GetProperty("Remaining")!.GetValue(frameB))!.Value;
+        Require(remA > remB && Math.Abs((remA - remB) - 0.016) < 0.001,
+            $"LiveViewForRender interpolates smoothly at 60-240 FPS ({remA:0.000}s -> {remB:0.000}s)");
+
         Pass($"DH 5 CompactPill ({baselinePill.X}x{baselinePill.Y}) & RadialDonut ({baselineDonut.X}x{baselineDonut.Y}) exhibit 0 px jitter across 11 ticks (12.0 -> 0.1)");
     }
 
@@ -886,6 +1098,15 @@ internal static class Program
         var cmdType = sdkAsm.GetType("VoK.Sdk.Ddo.IChatCommand")!;
         object cmd = DynamicMock.CreateChatCommand(cmdType, "alch", rest);
         var task = (Task)state.ChatHandler!.DynamicInvoke(cmd)!;
+        await task;
+    }
+
+    private static async Task InvokeKeyAsync(Delegate handler, Assembly sdkAsm, int vk, bool ctrl, bool shift, bool alt, bool win, bool isDown)
+    {
+        var argsType = sdkAsm.GetType("VoK.Sdk.Events.HotKeyEventArgs")!;
+        var factory = argsType.GetMethod("FromKeys", new[] { typeof(int), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool) })!;
+        object keyArgs = factory.Invoke(null, new object[] { vk, ctrl, shift, alt, win, !isDown, isDown })!;
+        var task = (Task)handler.DynamicInvoke(keyArgs)!;
         await task;
     }
 
@@ -974,12 +1195,32 @@ internal static class Program
 
     private sealed class MockDdoState
     {
+        public ulong CharacterId = 0x100001UL;
+        public string ServerName = "Cormyr";
+        public string EntityName = "TestAlch";
+        public string CharacterName = "TestAlch";
         public bool InTown;
         public bool ActiveSpikePresent = true;
+        public bool IncludeBaseStanceEffect = true;
+        public int AlchemistLevel = 20;
+        public bool OmitAlchemistLevelProperty;
+        public bool ThrowOnUpdateProperties;
+        public bool EngineOrange = true;
+        public bool EnginePurple;
+        public bool EngineGreen;
+        public int MostRecentSpellColor = 3; // Crimsonite
+        public bool VerifyWave1Concurrency;
+        public bool Wave1RanConcurrently;
+        public TaskCompletionSource<bool>? Wave1Barrier;
+        public HashSet<uint> HydratedPropertyIds { get; } = new();
         public Delegate? ChatHandler;
+        public Delegate? KeyDownHandler;
+        public Delegate? KeyUpHandler;
         public bool ChatRemoved;
         public List<string> PrintedLines { get; } = new();
         public (uint Bar, uint Slot)? LastHotbarInvoke;
+        public (uint Did, ulong TargetId)? LastActionInvoke;
+        public int ActionInvokeCount;
     }
 
     private class DynamicMock : DispatchProxy
@@ -1026,7 +1267,15 @@ internal static class Program
             // IDdoEventProvider registrars
             if (ret.IsInterface && ret.Name.StartsWith("IEventRegistrar", StringComparison.Ordinal))
             {
-                return CreateCustom(ret, (_, _) => null);
+                return CreateCustom(ret, (mi, a) =>
+                {
+                    if (mi.Name == "AddHandler" && a is { Length: 1 } && a[0] is Delegate del)
+                    {
+                        if (name == "get_KeyDown") _state.KeyDownHandler = del;
+                        else if (name == "get_KeyUp") _state.KeyUpHandler = del;
+                    }
+                    return null;
+                });
             }
             if (ret.IsInterface && ret.Name.StartsWith("IKeyedEventRegistrar", StringComparison.Ordinal))
             {
@@ -1049,17 +1298,79 @@ internal static class Program
             switch (name)
             {
                 case "GetCurrentCharacterId":
-                    return (ulong?)0x100001UL;
+                    return (ulong?)_state.CharacterId;
+                case "GetServerName":
+                    return _state.ServerName;
+                case "GetCurrentCharacterNameAsync":
+                    return Task.FromResult(_state.CharacterName);
                 case "InTownAsync":
+                {
+                    if (_state.VerifyWave1Concurrency)
+                    {
+                        _state.VerifyWave1Concurrency = false;
+                        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _state.Wave1Barrier = tcs;
+                        return WaitInTownAsync(tcs, _state);
+                    }
                     return Task.FromResult<bool?>(_state.InTown);
+                }
                 case "GetCurrentCharacterAsync":
                 {
+                    if (_state.Wave1Barrier is { } barrier)
+                    {
+                        _state.Wave1RanConcurrently = true;
+                        barrier.TrySetResult(true);
+                    }
                     var entityType = _sdkAsm.GetType("VoK.Sdk.IEntity")!;
-                    object entity = CreateCustom(entityType, (mi, _) => mi.Name switch
+                    var i32PropType = _sdkAsm.GetType("VoK.Sdk.Properties.IInt32Property")!;
+                    var bytePropType = _sdkAsm.GetType("VoK.Sdk.Properties.IByteProperty")!;
+                    object? GetMockProp(uint pid) => pid switch
+                    {
+                        0x1000BBE1u when !_state.OmitAlchemistLevelProperty => CreateCustom(i32PropType, (m, _) => m.Name switch
+                        {
+                            "get_PropertyId" => pid,
+                            "get_Int32Value" => (int?)_state.AlchemistLevel,
+                            "get_Value" => (object)_state.AlchemistLevel,
+                            _ => DefaultFor(m.ReturnType)
+                        }),
+                        0x1000BD9Bu => CreateCustom(bytePropType, (m, _) => m.Name switch
+                        {
+                            "get_PropertyId" => pid,
+                            "get_ByteValue" => (byte)(_state.EngineOrange ? 1 : 0),
+                            "get_Value" => (object)_state.EngineOrange,
+                            _ => DefaultFor(m.ReturnType)
+                        }),
+                        0x1000BD9Au => CreateCustom(bytePropType, (m, _) => m.Name switch
+                        {
+                            "get_PropertyId" => pid,
+                            "get_ByteValue" => (byte)(_state.EnginePurple ? 1 : 0),
+                            "get_Value" => (object)_state.EnginePurple,
+                            _ => DefaultFor(m.ReturnType)
+                        }),
+                        0x1000BD99u => CreateCustom(bytePropType, (m, _) => m.Name switch
+                        {
+                            "get_PropertyId" => pid,
+                            "get_ByteValue" => (byte)(_state.EngineGreen ? 1 : 0),
+                            "get_Value" => (object)_state.EngineGreen,
+                            _ => DefaultFor(m.ReturnType)
+                        }),
+                        0x1000BEE5u => CreateCustom(i32PropType, (m, _) => m.Name switch
+                        {
+                            "get_PropertyId" => pid,
+                            "get_Int32Value" => (int?)_state.MostRecentSpellColor,
+                            "get_Value" => (object)_state.MostRecentSpellColor,
+                            _ => DefaultFor(m.ReturnType)
+                        }),
+                        _ => null
+                    };
+                    object entity = CreateCustom(entityType, (mi, a) => mi.Name switch
                     {
                         "get_SpellPoints_Current" => (int?)1200,
                         "get_SpellPoints_Max" => (int?)2000,
-                        "get_Name" => "TestAlch",
+                        "get_Name" => _state.EntityName,
+                        "get_IsDeleted" => false,
+                        "UpdateProperties" => RecordHydration(a, _state),
+                        "GetProperty" => a is { Length: 1 } ? GetMockProp((uint)a[0]!) : null,
                         _ => DefaultFor(mi.ReturnType)
                     });
                     return typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(entityType).Invoke(null, new[] { entity });
@@ -1071,18 +1382,21 @@ internal static class Program
                     var dict = Activator.CreateInstance(dictType)!;
                     var add = dictType.GetMethod("Add")!;
 
-                    // Persistent Pyrite Reaction base stance (DID 2001, duration -1)
-                    object baseStance = CreateCustom(effectType, (mi, _) => mi.Name switch
+                    if (_state.IncludeBaseStanceEffect)
                     {
-                        "get_EffectId" => 50,
-                        "get_EffectDid" => 2001,
-                        "get_Duration" => (float?)-1f,
-                        "get_Expiration" => (DateTime?)DateTime.MaxValue,
-                        "get_Created" => DateTime.UtcNow.AddMinutes(-5),
-                        "get_IsPaused" => false,
-                        _ => DefaultFor(mi.ReturnType)
-                    });
-                    add.Invoke(dict, new[] { (object)50, baseStance });
+                        // Persistent Pyrite Reaction base stance (DID 2001, duration -1)
+                        object baseStance = CreateCustom(effectType, (mi, _) => mi.Name switch
+                        {
+                            "get_EffectId" => 50,
+                            "get_EffectDid" => 2001,
+                            "get_Duration" => (float?)-1f,
+                            "get_Expiration" => (DateTime?)DateTime.MaxValue,
+                            "get_Created" => DateTime.UtcNow.AddMinutes(-5),
+                            "get_IsPaused" => false,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                        add.Invoke(dict, new[] { (object)50, baseStance });
+                    }
 
                     if (_state.ActiveSpikePresent)
                     {
@@ -1100,27 +1414,143 @@ internal static class Program
                     }
                     return dict;
                 }
+                case "GetHotbarMap":
+                {
+                    var slotType = _sdkAsm.GetType("VoK.Sdk.Ddo.IHotbarSlot")!;
+                    var arr = Array.CreateInstance(slotType, 4);
+                    // Earlier Bar 0, Slot 0 consumable item (ItemIid != 0): must be excluded even though name matches Ceruleite
+                    object slotPotion = CreateCustom(slotType, (mi, _) => mi.Name switch
+                    {
+                        "get_Bar" => 0u,
+                        "get_Slot" => 0u,
+                        "get_ItemIid" => 0x5555UL,
+                        "get_ReferenceDid" => 3099u,
+                        "get_ShortcutType" => 2u,
+                        _ => DefaultFor(mi.ReturnType)
+                    });
+                    // Earlier Bar 0, Slot 1 weapon set (ShortcutType == 18): must be excluded
+                    object slotWeaponSet = CreateCustom(slotType, (mi, _) => mi.Name switch
+                    {
+                        "get_Bar" => 0u,
+                        "get_Slot" => 1u,
+                        "get_ItemIid" => 0UL,
+                        "get_ReferenceDid" => 3001u,
+                        "get_ShortcutType" => 18u,
+                        _ => DefaultFor(mi.ReturnType)
+                    });
+                    // Bar 2, Slot 3 -> outer SLA/selector 0x70032B30 pointing via Usage_Usable_m_didAction (0x10001AE9) to 3001
+                    object slotBlue = CreateCustom(slotType, (mi, _) => mi.Name switch
+                    {
+                        "get_Bar" => 2u,
+                        "get_Slot" => 3u,
+                        "get_ItemIid" => 0UL,
+                        "get_ReferenceDid" => 0x70032B30u,
+                        "get_ShortcutType" => 1u,
+                        _ => DefaultFor(mi.ReturnType)
+                    });
+                    object slotYellow = CreateCustom(slotType, (mi, _) => mi.Name switch
+                    {
+                        "get_Bar" => 2u,
+                        "get_Slot" => 4u,
+                        "get_ItemIid" => 0UL,
+                        "get_ReferenceDid" => 3002u,
+                        "get_ShortcutType" => 1u,
+                        _ => DefaultFor(mi.ReturnType)
+                    });
+                    arr.SetValue(slotPotion, 0);
+                    arr.SetValue(slotWeaponSet, 1);
+                    arr.SetValue(slotBlue, 2);
+                    arr.SetValue(slotYellow, 3);
+                    return arr;
+                }
+                case "GetSpellbooks":
+                {
+                    var sbType = _sdkAsm.GetType("VoK.Sdk.Ddo.ISpellbook")!;
+                    var listType = typeof(List<>).MakeGenericType(sbType);
+                    var list = Activator.CreateInstance(listType)!;
+                    // Real DDO class-selector DID (0x70032B37) has NO Name/Modifier2 directly; links via Spell_Master (0x100011CB) to 0x70032B52
+                    object sb = CreateCustom(sbType, (mi, _) => mi.Name switch
+                    {
+                        "get_PreparedSpells" => (IReadOnlyCollection<uint>)new uint[] { 0x70032B37u },
+                        "get_KnownSpells" => (IReadOnlyCollection<uint>)Array.Empty<uint>(),
+                        _ => DefaultFor(mi.ReturnType)
+                    });
+                    listType.GetMethod("Add")!.Invoke(list, new[] { sb });
+                    return list;
+                }
                 case "GetWeenieProperties":
                 {
                     uint did = args is { Length: 1 } ? (uint)args[0]! : 0u;
-                    string label = did == 2001u ? "Pyrite Reaction" : did == 2002u ? "Pyrite Reaction Spike" : "";
                     var propColType = _sdkAsm.GetType("VoK.Sdk.Properties.IPropertyCollection")!;
                     var sipType = _sdkAsm.GetType("VoK.Sdk.Properties.IStringInfoProperty")!;
+                    var bfType = _sdkAsm.GetType("VoK.Sdk.Properties.IBitFieldProperty")!;
                     var propType = _sdkAsm.GetType("VoK.Sdk.Properties.IProperty")!;
+                    var listType = typeof(List<>).MakeGenericType(propType);
+                    var list = Activator.CreateInstance(listType)!;
+
+                    // Outer selector weenies carry ZERO Name and ZERO Modifier2 — only Spell_Master / Usage_Usable_m_didAction link
+                    if (did == 0x70032B37u)
+                    {
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetUInt32PropertyValue" => a is { Length: 1 } && (uint)a[0]! == 0x100011CBu ? (uint?)0x70032B52u : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    if (did == 0x70032B30u)
+                    {
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetUInt32PropertyValue" => a is { Length: 1 } && (uint)a[0]! == 0x10001AE9u ? (uint?)3001u : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+
+                    string label = did switch
+                    {
+                        2001u => "Pyrite Reaction",
+                        2002u => "Pyrite Reaction Spike",
+                        3001u => "Stiffen Skin",
+                        3002u => "Curative Admixture: Cure Light Wounds",
+                        3099u => "Goldskin Potion",
+                        0x70032B52u => "Vial of Venom",
+                        _ => ""
+                    };
+                    uint mod2Flag = did switch
+                    {
+                        3001u => 0x12u, // AlchemistBlue
+                        0x70032B52u => 0x11u, // AlchemistRed
+                        _ => 0u
+                    };
+                    bool useActionNameProp = did is 3001u or 0x70032B52u;
                     object sip = CreateCustom(sipType, (mi, _) => mi.Name switch
                     {
-                        "get_PropertyName" => "Name",
+                        "get_PropertyId" => useActionNameProp ? 0x10001A56u : 0u,
+                        "get_PropertyName" => useActionNameProp ? "Action_Action_m_siName" : "Name",
                         "get_IsLiteral" => true,
                         "get_Text" => label,
                         "GetText" => label,
                         _ => DefaultFor(mi.ReturnType)
                     });
-                    var listType = typeof(List<>).MakeGenericType(propType);
-                    var list = Activator.CreateInstance(listType)!;
                     listType.GetMethod("Add")!.Invoke(list, new[] { sip });
-                    return CreateCustom(propColType, (mi, _) => mi.Name switch
+                    object? bf = mod2Flag != 0u
+                        ? CreateCustom(bfType, (mi, a) => mi.Name switch
+                        {
+                            "get_PropertyId" => 0x1000A810u,
+                            "get_PropertyName" => "Action_Action_m_eSpellModifier2Flags",
+                            "get_EnumType" => "Spell_Modifier2Flags",
+                            "HasEnumFlag" => a is { Length: 1 } && (uint)a[0]! == mod2Flag,
+                            _ => DefaultFor(mi.ReturnType)
+                        })
+                        : null;
+                    if (bf is not null) listType.GetMethod("Add")!.Invoke(list, new[] { bf });
+                    return CreateCustom(propColType, (mi, a) => mi.Name switch
                     {
                         "get_Properties" => list,
+                        "GetBitFieldProperty" => a is { Length: 1 } && (uint)a[0]! == 0x1000A810u ? bf : null,
+                        "GetStringInfoProperty" => a is { Length: 1 } && (uint)a[0]! == 0x10001A56u && useActionNameProp ? sip : null,
                         _ => DefaultFor(mi.ReturnType)
                     });
                 }
@@ -1136,9 +1566,37 @@ internal static class Program
                         _state.LastHotbarInvoke = ((uint)args[0]!, (uint)args[1]!);
                     return true;
                 }
+                case "InvokeAction":
+                {
+                    if (args is { Length: >= 2 })
+                    {
+                        _state.LastActionInvoke = ((uint)args[0]!, (ulong)args[1]!);
+                        _state.ActionInvokeCount++;
+                    }
+                    return null;
+                }
                 default:
                     return DefaultFor(ret);
             }
+        }
+
+        private static async Task<bool?> WaitInTownAsync(TaskCompletionSource<bool> barrier, MockDdoState state)
+        {
+            var completed = await Task.WhenAny(barrier.Task, Task.Delay(1500)).ConfigureAwait(false);
+            if (completed != barrier.Task)
+                state.Wave1RanConcurrently = false;
+            return state.InTown;
+        }
+
+        private static Task RecordHydration(object?[]? args, MockDdoState state)
+        {
+            if (state.ThrowOnUpdateProperties)
+                return Task.FromException(new InvalidOperationException("Simulated hydration failure"));
+            if (args is { Length: 1 } && args[0] is IEnumerable<uint> ids)
+            {
+                foreach (uint id in ids) state.HydratedPropertyIds.Add(id);
+            }
+            return Task.CompletedTask;
         }
 
         private static object? DefaultFor(Type t)

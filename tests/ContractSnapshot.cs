@@ -26,11 +26,18 @@ internal static class ContractSnapshot
         var townPaused = new TimerView(TimerMode.Paused, Reaction.Pyrite, 6, 12, false, 0, "Town • paused") { InTown = true };
         var state = new TimerState();
         state.Apply(1, 10, Reaction.Pyrite, 12, 12, false, false, 100, true);
-        compatibility["countdown.after-4s"] = state.Read(104).Remaining!;
+        var readAt104 = state.Read(104);
+        compatibility["countdown.after-4s"] = readAt104.Remaining!;
         state.Update(1, 6, 12, true, 106);
         compatibility["countdown.paused"] = state.Read(200).Remaining!;
         compatibility["detect.pyrite"] = ReactionMatcher.Match("Pyrite Reaction Spike", 12).ToString()!;
         compatibility["detect.permanent-excluded"] = ReactionMatcher.Match("Pyrite Reaction", -1) is null;
+        var quickCastSample = new Settings
+        {
+            QuickRespikeEnabled = true,
+            CeruleiteBar = 2,
+            CeruleiteSlot = 4
+        };
         var features = new SortedDictionary<string, object>
         {
             ["hud.active-text"] = HudPresentation.Text(active, false),
@@ -53,7 +60,16 @@ internal static class ContractSnapshot
             ["respike-alert.font-size"] = alert.FontSize(settings.FontSizePixels),
             ["respike-alert.starts-black"] = alert.BlackBackground,
             ["respike-alert.black-off-at-half-second"] = !alertState.Update(expired, .5, settings.RespikeAlertSeconds).BlackBackground,
-            ["respike-alert.ends-at-duration"] = !alertState.Update(expired, settings.RespikeAlertSeconds, settings.RespikeAlertSeconds).Enlarged
+            ["respike-alert.ends-at-duration"] = !alertState.Update(expired, settings.RespikeAlertSeconds, settings.RespikeAlertSeconds).Enlarged,
+            ["engine-stance.pyrite"] = ReactionMatcher.EvaluateEngineStance(true, false, false).ToString(),
+            ["engine-stance.required-primer-pyrite"] = ReactionMatcher.RequiredPrimerColorFor(Reaction.Pyrite).ToString(),
+            ["engine-stance.predict-pyrite-after-crimsonite"] = ReactionMatcher.PredictNextSpikeReaction(Reaction.Pyrite, PrimerColor.Crimsonite).ToString()!,
+            ["hud.auto-hide-non-alch-default"] = settings.AutoHideWhenNotAlchemist,
+            ["hud.auto-hide-non-alch-waiting"] = HudPresentation.ShouldAutoHideHud(true, true, 0, TimerMode.Waiting, false, false),
+            ["hud.live-render-smoothing"] = Math.Round(HudPresentation.LiveViewForRender(readAt104, 104.5).Remaining ?? -1, 3),
+            ["quick-respike.hotkey-normalize"] = HotkeyChord.Normalize("ctrl + shift + r"),
+            ["quick-respike.stance-aware-resolve"] = QuickRespikeResolver.Resolve(quickCastSample, Reaction.Pyrite).Source,
+            ["settings.character-key"] = SettingsStore.BuildCharacterKey("Thelanis", "Alchman")
         };
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         File.WriteAllText(path, JsonSerializer.Serialize(new { schema = 1, compatibility, features },
