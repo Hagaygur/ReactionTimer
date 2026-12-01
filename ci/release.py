@@ -41,6 +41,7 @@ assets = [
     f'dist/ReactionTimer-{version}-dh4-plugin.zip',
     f'dist/ReactionTimer-{version}-dh5-plugin.zip',
     'dist/plugin.metadata',
+    'dist/plugin.metadata.sig',
     f'dist/ReactionTimer-{version}-source.zip',
     'dist/contracts.json',
     'dist/version.json',

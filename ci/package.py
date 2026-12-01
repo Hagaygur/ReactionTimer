@@ -1,8 +1,13 @@
 """Validate DH 4 + DH 5 plugin archives, build the source archive, and write SHA256SUMS.txt."""
+import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import tempfile
 import zipfile
+
+from sign_dh5 import _find_openssl, _load_key_bytes, _run_quiet, _tool_env
 
 SOURCE_DIRS = ('src', 'src-dh5', 'tests', 'ci', '.github', '.vscode', 'docs')
 SOURCE_FILES = (
@@ -78,6 +83,16 @@ def validate_dh5_archive(plugin_path, version):
             raise AssertionError('DH 5 plugin.metadata UpdateSource mismatch')
 
 
+def compute_feed_sequence(version):
+    parts = str(version).removeprefix('v').split('.')
+    if len(parts) < 3:
+        raise ValueError(f'Expected semantic version major.minor.patch, got: {version!r}')
+    major, minor, patch = int(parts[0]), int(parts[1]), int(parts[2])
+    if major < 0 or minor < 0 or patch < 0:
+        raise ValueError(f'Version components must be non-negative, got: {version!r}')
+    return major * 1_000_000 + minor * 1_000 + patch
+
+
 def write_update_metadata(dh5_plugin, version, output_path=Path('dist/plugin.metadata')):
     dh5_plugin = Path(dh5_plugin)
     output_path = Path(output_path)
@@ -88,7 +103,7 @@ def write_update_metadata(dh5_plugin, version, output_path=Path('dist/plugin.met
         'ProductInfoUrl': 'https://github.com/Hagaygur/ReactionTimer',
         'UpdateSource': 'https://github.com/Hagaygur/ReactionTimer/releases/latest/download/plugin.metadata',
         'CurrentVersion': full_version,
-        'Sequence': 0,
+        'Sequence': compute_feed_sequence(version),
         'MinimumVersion': None,
         'AllowedVersions': [
             {
@@ -103,13 +118,61 @@ def write_update_metadata(dh5_plugin, version, output_path=Path('dist/plugin.met
     return output_path
 
 
-def main():
+def sign_update_metadata(metadata_path, key_file=None, require_signed=False):
+    metadata_path = Path(metadata_path)
+    key_bytes = _load_key_bytes(key_file)
+    if key_bytes is None:
+        if require_signed:
+            raise RuntimeError(
+                'Author signing key is required to sign update metadata '
+                '(set --key-file, DH_AUTHOR_KEY_FILE, or DH_AUTHOR_KEY_B64).'
+            )
+        return None
+
+    sig_path = metadata_path.with_name(metadata_path.name + '.sig')
+    env = _tool_env()
+    openssl = _find_openssl()
+    with tempfile.TemporaryDirectory(prefix='alch-feed-sign-') as tmp:
+        tmp_dir = Path(tmp)
+        key_path = tmp_dir / 'author.key'
+        key_path.write_bytes(key_bytes)
+        if os.name != 'nt':
+            os.chmod(key_path, 0o600)
+
+        pub_path = tmp_dir / 'author.pem'
+        pub_pem = _run_quiet([openssl, 'pkey', '-in', str(key_path), '-pubout'], env)
+        pub_path.write_bytes(pub_pem)
+
+        _run_quiet(
+            [openssl, 'dgst', '-sha256', '-sign', str(key_path),
+             '-out', str(sig_path), str(metadata_path)],
+            env,
+        )
+        _run_quiet(
+            [openssl, 'dgst', '-sha256', '-verify', str(pub_path),
+             '-signature', str(sig_path), str(metadata_path)],
+            env,
+        )
+    return sig_path
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--key-file', default=None)
+    parser.add_argument('--require-signed', action='store_true')
+    args = parser.parse_args(argv)
+
     version = json.loads(Path('dist/version.json').read_text(encoding='utf-8'))['version']
     dh4_plugin = Path(f'dist/ReactionTimer-{version}-dh4-plugin.zip')
     dh5_plugin = Path(f'dist/ReactionTimer-{version}-dh5-plugin.zip')
     validate_dh4_archive(dh4_plugin, version)
     validate_dh5_archive(dh5_plugin, version)
     update_metadata = write_update_metadata(dh5_plugin, version)
+    update_metadata_sig = sign_update_metadata(
+        update_metadata,
+        key_file=args.key_file,
+        require_signed=args.require_signed,
+    )
 
     # Explicit source allowlist: never ship downloaded SDKs, build output, private keys, or git internals.
     source = Path(f'dist/ReactionTimer-{version}-source.zip')
@@ -117,12 +180,16 @@ def main():
         for rel, path in iter_source_files(Path('.')):
             archive.write(path, rel.as_posix())
 
-    files = [dh4_plugin, dh5_plugin, update_metadata, source, Path('dist/contracts.json'), Path('dist/version.json')]
+    files = [dh4_plugin, dh5_plugin, update_metadata]
+    if update_metadata_sig is not None:
+        files.append(update_metadata_sig)
+    files.extend([source, Path('dist/contracts.json'), Path('dist/version.json')])
     Path('dist/SHA256SUMS.txt').write_text(
         ''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files),
         encoding='utf-8',
     )
-    print('PASS DH 4 and DH 5 installers verified; update metadata, separate source archive, and SHA256SUMS.txt created')
+    sig_status = 'signed' if update_metadata_sig is not None else 'unsigned'
+    print(f'PASS DH 4 and DH 5 installers verified; update metadata ({sig_status}), separate source archive, and SHA256SUMS.txt created')
 
 
 if __name__ == '__main__':

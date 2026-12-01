@@ -1,3 +1,4 @@
+import base64
 import copy
 import hashlib
 import json
@@ -11,8 +12,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from package import iter_source_files, write_update_metadata
-from sign_dh5 import DEFAULT_UPDATE_SOURCE, package_dh5
+from package import compute_feed_sequence, iter_source_files, sign_update_metadata, write_update_metadata
+from sign_dh5 import DEFAULT_UPDATE_SOURCE, _find_openssl, _tool_env, package_dh5
 from version import bump, classify, code_changed, commit_level
 
 
@@ -345,7 +346,7 @@ class PackagingSecurityAndDocsTests(unittest.TestCase):
             self.assertEqual(data['ProductInfoUrl'], 'https://github.com/Hagaygur/ReactionTimer')
             self.assertEqual(data['UpdateSource'], DEFAULT_UPDATE_SOURCE)
             self.assertEqual(data['CurrentVersion'], '1.2.1.0')
-            self.assertEqual(data['Sequence'], 0)
+            self.assertEqual(data['Sequence'], 1002001)
             self.assertIsNone(data['MinimumVersion'])
             self.assertEqual(len(data['AllowedVersions']), 1)
             entry = data['AllowedVersions'][0]
@@ -357,6 +358,76 @@ class PackagingSecurityAndDocsTests(unittest.TestCase):
             self.assertEqual(len(entry['Checksum']), 128)
             self.assertEqual(entry['Checksum'], expected_sha512)
             self.assertEqual(entry['Checksum'], entry['Checksum'].upper())
+
+    def test_compute_feed_sequence_monotonic(self):
+        self.assertEqual(compute_feed_sequence('1.0.0'), 1_000_000)
+        self.assertEqual(compute_feed_sequence('1.2.1'), 1_002_001)
+        self.assertEqual(compute_feed_sequence('1.2.2'), 1_002_002)
+        self.assertEqual(compute_feed_sequence('v1.2.2'), 1_002_002)
+        self.assertEqual(compute_feed_sequence('2.0.0'), 2_000_000)
+        versions = ['1.0.0', '1.0.1', '1.1.0', '1.2.1', '1.2.2', '1.3.0', '2.0.0']
+        seqs = [compute_feed_sequence(v) for v in versions]
+        self.assertEqual(seqs, sorted(set(seqs)))
+        with self.assertRaises(ValueError):
+            compute_feed_sequence('1.2')
+        with self.assertRaises(ValueError):
+            compute_feed_sequence('-1.0.0')
+
+    def test_sign_update_metadata_rsa_sha256_and_require_signed(self):
+        openssl = _find_openssl()
+        env = _tool_env()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            zip_path = root / 'ReactionTimer-1.2.2-dh5-plugin.zip'
+            zip_path.write_bytes(b'PK\x03\x04dummy-dh5-plugin-1.2.2')
+            meta_path = write_update_metadata(zip_path, '1.2.2', output_path=root / 'plugin.metadata')
+            self.assertEqual(json.loads(meta_path.read_text(encoding='utf-8'))['Sequence'], 1_002_002)
+
+            # Without a key: optional returns None, require_signed raises.
+            with patch.dict(os.environ, {'DH_AUTHOR_KEY_FILE': '', 'DH_AUTHOR_KEY_B64': '', 'DH5_AUTHOR_KEY_B64': ''}, clear=False):
+                self.assertIsNone(sign_update_metadata(meta_path, require_signed=False))
+                self.assertFalse((root / 'plugin.metadata.sig').exists())
+                with self.assertRaisesRegex(RuntimeError, 'Author signing key is required'):
+                    sign_update_metadata(meta_path, require_signed=True)
+
+            # Generate ephemeral RSA-2048 keypair in temp dir.
+            key_path = root / 'ephemeral.key'
+            pub_path = root / 'ephemeral.pem'
+            subprocess.run(
+                [openssl, 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', str(key_path)],
+                env=env, check=True, capture_output=True,
+            )
+            subprocess.run(
+                [openssl, 'pkey', '-in', str(key_path), '-pubout', '-out', str(pub_path)],
+                env=env, check=True, capture_output=True,
+            )
+
+            # Sign via --key-file and independently verify with OpenSSL RSA-SHA256.
+            sig_path = sign_update_metadata(meta_path, key_file=str(key_path), require_signed=True)
+            self.assertEqual(sig_path, root / 'plugin.metadata.sig')
+            self.assertEqual(len(sig_path.read_bytes()), 256)
+            verify_ok = subprocess.run(
+                [openssl, 'dgst', '-sha256', '-verify', str(pub_path), '-signature', str(sig_path), str(meta_path)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(verify_ok.returncode, 0, verify_ok.stderr)
+
+            # Sign via DH_AUTHOR_KEY_B64 env var.
+            sig_path.unlink()
+            key_b64 = base64.b64encode(key_path.read_bytes()).decode('ascii')
+            with patch.dict(os.environ, {'DH_AUTHOR_KEY_FILE': '', 'DH_AUTHOR_KEY_B64': key_b64}, clear=False):
+                sig_path_env = sign_update_metadata(meta_path, require_signed=True)
+            self.assertEqual(sig_path_env, sig_path)
+            self.assertTrue(sig_path.is_file())
+
+            # Tampering with metadata must fail signature verification.
+            tampered = root / 'plugin.metadata.tampered'
+            tampered.write_bytes(meta_path.read_bytes() + b' ')
+            verify_bad = subprocess.run(
+                [openssl, 'dgst', '-sha256', '-verify', str(pub_path), '-signature', str(sig_path), str(tampered)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(verify_bad.returncode, 0)
 
 
 if __name__ == '__main__':
