@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,8 +11,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from package import iter_source_files
-from sign_dh5 import package_dh5
+from package import iter_source_files, write_update_metadata
+from sign_dh5 import DEFAULT_UPDATE_SOURCE, package_dh5
 from version import bump, classify, code_changed, commit_level
 
 
@@ -325,6 +326,37 @@ class PackagingSecurityAndDocsTests(unittest.TestCase):
                     sorted(archive.namelist()),
                     ['VoK.ReactionTimer.deps.json', 'VoK.ReactionTimer.dll', 'plugin.metadata'],
                 )
+                meta = json.loads(archive.read('plugin.metadata').decode('utf-8'))
+                self.assertEqual(meta['UpdateSource'], DEFAULT_UPDATE_SOURCE)
+
+    def test_write_update_metadata_emits_sha512_feed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            zip_path = root / 'ReactionTimer-1.2.1-dh5-plugin.zip'
+            payload_bytes = b'PK\x03\x04dummy-dh5-plugin-archive-bytes'
+            zip_path.write_bytes(payload_bytes)
+            expected_sha512 = hashlib.sha512(payload_bytes).hexdigest().upper()
+            out_path = root / 'plugin.metadata'
+
+            written = write_update_metadata(zip_path, '1.2.1', output_path=out_path)
+            self.assertEqual(written, out_path)
+            data = json.loads(out_path.read_text(encoding='utf-8'))
+            self.assertEqual(data['PluginName'], 'Alch Reaction Timer')
+            self.assertEqual(data['ProductInfoUrl'], 'https://github.com/Hagaygur/ReactionTimer')
+            self.assertEqual(data['UpdateSource'], DEFAULT_UPDATE_SOURCE)
+            self.assertEqual(data['CurrentVersion'], '1.2.1.0')
+            self.assertEqual(data['Sequence'], 0)
+            self.assertIsNone(data['MinimumVersion'])
+            self.assertEqual(len(data['AllowedVersions']), 1)
+            entry = data['AllowedVersions'][0]
+            self.assertEqual(entry['Version'], '1.2.1.0')
+            self.assertEqual(
+                entry['Url'],
+                'https://github.com/Hagaygur/ReactionTimer/releases/download/v1.2.1/ReactionTimer-1.2.1-dh5-plugin.zip',
+            )
+            self.assertEqual(len(entry['Checksum']), 128)
+            self.assertEqual(entry['Checksum'], expected_sha512)
+            self.assertEqual(entry['Checksum'], entry['Checksum'].upper())
 
 
 if __name__ == '__main__':

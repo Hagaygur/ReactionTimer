@@ -12,6 +12,7 @@ public sealed class Dh5Plugin : IPlugin
 {
     public const string PluginGuid = "fc0b3f68-e30d-4d1f-b2ac-4e5d62bb1725";
     public const string PluginDisplayName = "Alch Reaction Timer";
+    public const string UpdateSourceUrl = "https://github.com/Hagaygur/ReactionTimer/releases/latest/download/plugin.metadata";
 
     private Dh5TimerEngine? _engine;
     private Dh5ReactionTimerUi? _ui;

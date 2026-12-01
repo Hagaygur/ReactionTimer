@@ -22,6 +22,7 @@ internal static class Program
     private const string ExpectedCompany = "Warned";
     private const string ExpectedAssemblyBase = "VoK.ReactionTimer";
     private const string ExpectedIconResource = "Icon.png";
+    private const string ExpectedUpdateSource = "https://github.com/Hagaygur/ReactionTimer/releases/latest/download/plugin.metadata";
 
     private static readonly string[] ForbiddenAssemblies =
     {
@@ -236,6 +237,7 @@ internal static class Program
         {
             var root = metaDoc.RootElement;
             Require(root.GetProperty("PluginName").GetString() == ExpectedPluginName, "plugin.metadata PluginName matches");
+            Require(root.GetProperty("UpdateSource").GetString() == ExpectedUpdateSource, "plugin.metadata UpdateSource matches release feed URL");
             string? curVer = root.GetProperty("CurrentVersion").GetString();
             Require(!string.IsNullOrWhiteSpace(curVer), "plugin.metadata CurrentVersion present");
             var allowed = root.GetProperty("AllowedVersions");

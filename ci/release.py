@@ -40,6 +40,7 @@ if lookup.returncode != 0:
 assets = [
     f'dist/ReactionTimer-{version}-dh4-plugin.zip',
     f'dist/ReactionTimer-{version}-dh5-plugin.zip',
+    'dist/plugin.metadata',
     f'dist/ReactionTimer-{version}-source.zip',
     'dist/contracts.json',
     'dist/version.json',

@@ -74,6 +74,33 @@ def validate_dh5_archive(plugin_path, version):
             raise AssertionError('DH 5 plugin.metadata PluginName mismatch')
         if metadata['CurrentVersion'] != version + '.0':
             raise AssertionError('DH 5 plugin.metadata CurrentVersion mismatch')
+        if metadata.get('UpdateSource') != 'https://github.com/Hagaygur/ReactionTimer/releases/latest/download/plugin.metadata':
+            raise AssertionError('DH 5 plugin.metadata UpdateSource mismatch')
+
+
+def write_update_metadata(dh5_plugin, version, output_path=Path('dist/plugin.metadata')):
+    dh5_plugin = Path(dh5_plugin)
+    output_path = Path(output_path)
+    checksum = hashlib.sha512(dh5_plugin.read_bytes()).hexdigest().upper()
+    full_version = f'{version}.0'
+    payload = {
+        'PluginName': 'Alch Reaction Timer',
+        'ProductInfoUrl': 'https://github.com/Hagaygur/ReactionTimer',
+        'UpdateSource': 'https://github.com/Hagaygur/ReactionTimer/releases/latest/download/plugin.metadata',
+        'CurrentVersion': full_version,
+        'Sequence': 0,
+        'MinimumVersion': None,
+        'AllowedVersions': [
+            {
+                'Version': full_version,
+                'Url': f'https://github.com/Hagaygur/ReactionTimer/releases/download/v{version}/ReactionTimer-{version}-dh5-plugin.zip',
+                'Checksum': checksum,
+            }
+        ],
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
+    return output_path
 
 
 def main():
@@ -82,6 +109,7 @@ def main():
     dh5_plugin = Path(f'dist/ReactionTimer-{version}-dh5-plugin.zip')
     validate_dh4_archive(dh4_plugin, version)
     validate_dh5_archive(dh5_plugin, version)
+    update_metadata = write_update_metadata(dh5_plugin, version)
 
     # Explicit source allowlist: never ship downloaded SDKs, build output, private keys, or git internals.
     source = Path(f'dist/ReactionTimer-{version}-source.zip')
@@ -89,12 +117,12 @@ def main():
         for rel, path in iter_source_files(Path('.')):
             archive.write(path, rel.as_posix())
 
-    files = [dh4_plugin, dh5_plugin, source, Path('dist/contracts.json'), Path('dist/version.json')]
+    files = [dh4_plugin, dh5_plugin, update_metadata, source, Path('dist/contracts.json'), Path('dist/version.json')]
     Path('dist/SHA256SUMS.txt').write_text(
         ''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files),
         encoding='utf-8',
     )
-    print('PASS DH 4 and DH 5 installers verified; separate source archive and SHA256SUMS.txt created')
+    print('PASS DH 4 and DH 5 installers verified; update metadata, separate source archive, and SHA256SUMS.txt created')
 
 
 if __name__ == '__main__':

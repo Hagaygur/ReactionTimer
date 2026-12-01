@@ -56,7 +56,7 @@ Download the runtime archive for your host from [GitHub Releases](https://github
 ### Option A: Dungeon Helper 5 Beta (`5.3.0.0`, `x64`)
 
 1. Close DDO. In Dungeon Helper 5 Beta, open **Plugins → Install from zip** and select **`ReactionTimer-X.Y.Z-dh5-plugin.zip`**.
-2. The archive is Authenticode- and manifest-signed for plugin **`Alch Reaction Timer`** (`fc0b3f68-e30d-4d1f-b2ac-4e5d62bb1725`, community entitlement by `Warned`) with all 8 canonical files at archive root.
+2. The archive is Authenticode- and manifest-signed for plugin **`Alch Reaction Timer`** (`fc0b3f68-e30d-4d1f-b2ac-4e5d62bb1725`, community entitlement by `Warned`) with all 8 canonical files at archive root, and declares `UpdateSource` pointing to the hosted release `plugin.metadata` (SHA-512 verified) for DH 5 in-app auto-updates.
 3. Launch DDO in **DX10 or DX11** (`x64`). Shared settings live at `%LocalAppData%\DungeonHelperData\plugins\Alch Reaction Timer\reaction-timer.json` and per-character profiles at `...\characters\<server>_<characterName>.json`.
 
 ### Option B: Dungeon Helper 4 (`4.2.1.0`)
