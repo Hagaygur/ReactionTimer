@@ -1104,8 +1104,9 @@ internal static class Program
     private static async Task InvokeKeyAsync(Delegate handler, Assembly sdkAsm, int vk, bool ctrl, bool shift, bool alt, bool win, bool isDown)
     {
         var argsType = sdkAsm.GetType("VoK.Sdk.Events.HotKeyEventArgs")!;
-        var factory = argsType.GetMethod("FromKeys", new[] { typeof(int), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool) })!;
-        object keyArgs = factory.Invoke(null, new object[] { vk, ctrl, shift, alt, win, !isDown, isDown })!;
+        var ctor = argsType.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .Single(c => c.GetParameters().Length == 8);
+        object keyArgs = ctor.Invoke(new object[] { vk, 0u, ctrl, shift, alt, win, !isDown, isDown });
         var task = (Task)handler.DynamicInvoke(keyArgs)!;
         await task;
     }
