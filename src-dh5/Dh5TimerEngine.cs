@@ -66,6 +66,8 @@ internal sealed class Dh5TimerEngine : IDisposable
     private const uint UsageUsableActionPropertyId = 0x10001AE9u;
     private const uint SpellMasterPropertyId = 0x100011CBu;
     private const uint SpellArrayPropertyId = 0x100011ADu;
+    private const uint SpellSelectorPropertyId = 0x10002CB1u;
+    private const uint SpellChoiceArrayPropertyId = 0x10002CB2u;
     private const uint FeatGrantedSpellPropertyId = 0x1000354Du;
     private const uint FeatGrantedSpellsArrayPropertyId = 0x100087D6u;
     private const uint FeatBaseFeatPropertyId = 0x10001809u;
@@ -91,7 +93,14 @@ internal sealed class Dh5TimerEngine : IDisposable
     private const int MaxPrimerClassifyHops = 6;
     private const int MaxPrimerClassifyNodes = 32;
     private const int MaxCooldownTimerCacheEntries = 256;
+    private const int MaxItemActionDidCacheEntries = 256;
+    private const int MaxItemResolveAttempts = 5;
+    private const int MaxLearnedCooldownTimerEntries = 64;
+    private const uint CooldownTimerPropertyType = 13u;
     private const double CooldownReadinessToleranceSeconds = 0.05;
+    private const double MaxLearnedCooldownDurationSeconds = 3600.0;
+    private const int CooldownLearnFirstProbeDelayMs = 300;
+    private const int CooldownLearnSecondProbeDelayMs = 1000;
 
     private static readonly uint[] AlchemistHydrationPropertyIds =
     {
@@ -122,11 +131,20 @@ internal sealed class Dh5TimerEngine : IDisposable
     private readonly object _logLock = new();
     private readonly object _primerCacheLock = new();
     private readonly Dictionary<uint, uint[]> _cooldownTimerCache = new();
+    private readonly Dictionary<ulong, uint> _itemActionDidCache = new();
+    private readonly Dictionary<ulong, int> _itemResolveFailures = new();
+    private readonly ConcurrentDictionary<(int Bar1, int Slot1, uint ActionDid), uint[]> _learnedCooldownTimers = new();
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly object _learnProbeLock = new();
+    private CancellationTokenSource? _activeLearnProbeCts;
+    private long _learnSessionEpoch;
     private IReadOnlyDictionary<uint, double> _publishedTimerExpiries = new Dictionary<uint, double>();
     private ICharacter? _cachedBuildData;
     private ulong _cachedBuildDataCharId;
     private IHotbarSlot[]? _cachedHotbarMap;
     private bool _hotbarMapDirty = true;
+    private int _emptyHotbarChecksRemaining = MaxEmptySeedChecks;
+    private double _nextEmptyHotbarRetryAt;
     private readonly ConcurrentDictionary<string, double> _lastCategoryLog = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<EffectMessage> _events = new();
     private readonly Dictionary<int, (string Name, double RetryAt)> _names = new();
@@ -202,6 +220,15 @@ internal sealed class Dh5TimerEngine : IDisposable
         catch (Exception e)
         {
             LogRateLimited("hotbar-event-register", e);
+        }
+
+        try
+        {
+            eventsProvider.OnHotbarUsage?.AddHandler(HandleHotbarUsageAsync);
+        }
+        catch (Exception e)
+        {
+            LogRateLimited("hotbar-usage-register", e);
         }
 
         try
@@ -435,6 +462,11 @@ internal sealed class Dh5TimerEngine : IDisposable
             try
             {
                 bool ok = _data.InvokeHotbar(bar, slot, null);
+                if (ok)
+                {
+                    uint actionDid = LookupTargetActionDid(bar1, slot1, spellDid);
+                    ScheduleCooldownLearnProbe(bar1, slot1, actionDid);
+                }
                 message = ok
                     ? $"Queued {labelPrefix}Quick Re-Spike (Bar {bar1}, Slot {slot1})."
                     : $"Game declined {labelPrefix}Quick Re-Spike (Bar {bar1}, Slot {slot1}).";
@@ -454,6 +486,7 @@ internal sealed class Dh5TimerEngine : IDisposable
             {
                 ulong selfId = characterId ?? _data.GetCurrentCharacterId() ?? 0UL;
                 _data.InvokeAction((uint)spellDid, selfId);
+                ScheduleCooldownLearnProbe(0, 0, unchecked((uint)spellDid));
                 message = $"Queued {labelPrefix}Quick Re-Spike (Spell DID {spellDid}).";
                 return true;
             }
@@ -488,7 +521,10 @@ internal sealed class Dh5TimerEngine : IDisposable
         return resolved;
     }
 
-    private uint[] ComputeCooldownTimerPropertyIds(uint actionDid)
+    private uint[] ComputeCooldownTimerPropertyIds(uint actionDid) =>
+        ComputeCooldownTimerPropertyIdsCore(actionDid, SafeGetWeenieProperties(actionDid));
+
+    private uint[] ComputeCooldownTimerPropertyIdsCore(uint actionDid, IPropertyCollection? baseProps)
     {
         try
         {
@@ -496,7 +532,7 @@ internal sealed class Dh5TimerEngine : IDisposable
             // 1. Item / Usable Action links: 0x10001AE9 -> its 0x100011CB, then 0x100011AF -> its 0x100011CB
             // 2. Direct 0x100011CB Spell_Master -> Base actionDid (preserves active SLA Feat's own 0x10001DCA Timer1, e.g. 0x70032CDE -> 0x1000BEE9)
             // 3. Enhancement / Feat wrapper chain: 0x10005CFD / 0x10005CFB / 0x10001801 / 0x10001809 Feat_BaseFeat (up to 4 hops, e.g. 0x70032CAE -> 0x70032CDE)
-            // 4. GrantedSpell / Spell_Array fallback: 0x1000354D / 0x100087D6 / 0x100011AD (+ each target's 0x100011CB Spell_Master) for shared Timer2/Timer3 or passive wrappers.
+            // 4. Spell_Selector / Spell_Choice_Array & GrantedSpell / Spell_Array fallback (never clobbering earlier SLA Timer1).
             var candidates = new List<uint>(12);
             var seen = new HashSet<uint>();
             void AddCandidate(uint id)
@@ -505,7 +541,6 @@ internal sealed class Dh5TimerEngine : IDisposable
                     candidates.Add(id);
             }
 
-            IPropertyCollection? baseProps = SafeGetWeenieProperties(actionDid);
             if (baseProps is not null)
             {
                 uint? usableAction = ReadPropertyIdRef(baseProps, UsageUsableActionPropertyId);
@@ -566,9 +601,57 @@ internal sealed class Dh5TimerEngine : IDisposable
                     }
                 }
 
-                // Append GrantedSpell / GrantedSpells_Array / Spell_Array (+ each target's Spell_Master) after the feat chain.
+                // Helper to append Spell_Selector (0x10002CB1) -> Spell_Master and Spell_Choice_Array (0x10002CB2) choices -> Spell_Master.
+                var choiceScratch = new List<uint>(8);
+                void AddSelectorAndChoices(IPropertyCollection sourceProps)
+                {
+                    uint? selectorDid = ReadPropertyIdRef(sourceProps, SpellSelectorPropertyId);
+                    if (selectorDid is > 0u)
+                    {
+                        AddCandidate(selectorDid.Value);
+                        IPropertyCollection? selProps = SafeGetWeenieProperties(selectorDid.Value);
+                        if (selProps is not null)
+                        {
+                            uint? selMaster = ReadPropertyIdRef(selProps, SpellMasterPropertyId);
+                            if (selMaster is > 0u) AddCandidate(selMaster.Value);
+
+                            choiceScratch.Clear();
+                            ExtractPropertyDids(selProps, SpellChoiceArrayPropertyId, choiceScratch, maxItems: 8);
+                            foreach (uint selChoiceDid in choiceScratch)
+                            {
+                                if (selChoiceDid == 0u) continue;
+                                AddCandidate(selChoiceDid);
+                                IPropertyCollection? scProps = SafeGetWeenieProperties(selChoiceDid);
+                                if (scProps is not null)
+                                {
+                                    uint? scMaster = ReadPropertyIdRef(scProps, SpellMasterPropertyId);
+                                    if (scMaster is > 0u) AddCandidate(scMaster.Value);
+                                }
+                            }
+                        }
+                    }
+
+                    choiceScratch.Clear();
+                    ExtractPropertyDids(sourceProps, SpellChoiceArrayPropertyId, choiceScratch, maxItems: 8);
+                    foreach (uint choiceDid in choiceScratch)
+                    {
+                        if (choiceDid == 0u) continue;
+                        AddCandidate(choiceDid);
+                        IPropertyCollection? cProps = SafeGetWeenieProperties(choiceDid);
+                        if (cProps is not null)
+                        {
+                            uint? cMaster = ReadPropertyIdRef(cProps, SpellMasterPropertyId);
+                            if (cMaster is > 0u) AddCandidate(cMaster.Value);
+                        }
+                    }
+                }
+
+                // Append Spell_Selector / Spell_Choice_Array and GrantedSpell / GrantedSpells_Array / Spell_Array
+                // (+ each target's Spell_Master and sub-spell Spell_Selector / Spell_Choice_Array) after the feat chain.
                 foreach (var (_, fProps) in featChain)
                 {
+                    AddSelectorAndChoices(fProps);
+
                     foreach (uint gsPid in new[] { FeatGrantedSpellPropertyId, FeatGrantedSpellsArrayPropertyId, SpellArrayPropertyId })
                     {
                         linkScratch.Clear();
@@ -582,6 +665,7 @@ internal sealed class Dh5TimerEngine : IDisposable
                             {
                                 uint? gMaster = ReadPropertyIdRef(gProps, SpellMasterPropertyId);
                                 if (gMaster is > 0u) AddCandidate(gMaster.Value);
+                                AddSelectorAndChoices(gProps);
                             }
                         }
                     }
@@ -618,6 +702,127 @@ internal sealed class Dh5TimerEngine : IDisposable
         }
     }
 
+    private void RecordItemResolveFailure(ulong itemIid)
+    {
+        if (itemIid == 0UL) return;
+        lock (_primerCacheLock)
+        {
+            if (_itemResolveFailures.Count >= MaxItemActionDidCacheEntries && !_itemResolveFailures.ContainsKey(itemIid))
+                _itemResolveFailures.Clear();
+            _itemResolveFailures[itemIid] = _itemResolveFailures.TryGetValue(itemIid, out int prev) ? prev + 1 : 1;
+        }
+    }
+
+    private async Task ResolveConfiguredItemHotbarSlotsAsync(Settings s, bool forceRefreshHotbars)
+    {
+        if (forceRefreshHotbars)
+        {
+            lock (_primerCacheLock) _itemResolveFailures.Clear();
+        }
+
+        (int Bar, int Slot)[] targets =
+        {
+            (s.CrimsoniteBar, s.CrimsoniteSlot),
+            (s.GildleafBar, s.GildleafSlot),
+            (s.CeruleiteBar, s.CeruleiteSlot),
+            (s.QuickRespikeBar, s.QuickRespikeSlot)
+        };
+
+        bool anyValidHotbar = false;
+        foreach (var (bar, slot) in targets)
+        {
+            if (QuickRespikeResolver.HasValidHotbar(bar, slot))
+            {
+                anyValidHotbar = true;
+                break;
+            }
+        }
+        if (!anyValidHotbar) return;
+
+        IHotbarSlot[]? hotbars = GetCachedHotbarMap(forceRefresh: forceRefreshHotbars);
+        if (hotbars is null || hotbars.Length == 0) return;
+
+        List<ulong>? itemIidsToResolve = null;
+        foreach (var (bar, slot) in targets)
+        {
+            if (!QuickRespikeResolver.HasValidHotbar(bar, slot)) continue;
+            uint targetBar = (uint)(bar - 1);
+            uint targetSlot = (uint)(slot - 1);
+            foreach (IHotbarSlot? hbSlot in hotbars)
+            {
+                if (hbSlot is null || hbSlot.Bar != targetBar || hbSlot.Slot != targetSlot) continue;
+                if (hbSlot.ShortcutType == 18 || hbSlot.ReferenceDid != 0 || hbSlot.ItemIid == 0) continue;
+                bool shouldResolve;
+                lock (_primerCacheLock)
+                {
+                    shouldResolve = !_itemActionDidCache.ContainsKey(hbSlot.ItemIid) &&
+                        (forceRefreshHotbars ||
+                         !_itemResolveFailures.TryGetValue(hbSlot.ItemIid, out int fails) ||
+                         fails < MaxItemResolveAttempts);
+                }
+                if (shouldResolve)
+                {
+                    itemIidsToResolve ??= new List<ulong>(4);
+                    if (!itemIidsToResolve.Contains(hbSlot.ItemIid))
+                        itemIidsToResolve.Add(hbSlot.ItemIid);
+                }
+            }
+        }
+
+        if (itemIidsToResolve is null) return;
+
+        foreach (ulong itemIid in itemIidsToResolve)
+        {
+            if (_disposed) return;
+            IEntity? itemEnt = await SafeGetEntityAsync(itemIid).ConfigureAwait(false);
+            if (_disposed) return;
+            if (itemEnt is null || itemEnt.IsDeleted)
+            {
+                RecordItemResolveFailure(itemIid);
+                continue;
+            }
+
+            IPropertyCollection? wProps = null;
+            try { wProps = itemEnt.WeeniePropertyCollection; }
+            catch (Exception ex) { LogRateLimited("item-weenie-props", ex); }
+
+            uint? weenieId = null;
+            try { weenieId = itemEnt.WeenieId; }
+            catch (Exception ex) { LogRateLimited("item-weenie-id", ex); }
+
+            uint resolvedDid = (wProps is not null ? ReadPropertyIdRef(wProps, UsageUsableActionPropertyId) : null)
+                ?? weenieId
+                ?? (wProps is not null ? ReadPropertyIdRef(wProps, SpellPropertyId) : null)
+                ?? 0u;
+            if (resolvedDid == 0u)
+            {
+                RecordItemResolveFailure(itemIid);
+                continue;
+            }
+
+            uint[] computedTimers = ComputeCooldownTimerPropertyIds(resolvedDid);
+            uint[] fallbackTimers = computedTimers.Length == 0 && wProps is not null
+                ? ComputeCooldownTimerPropertyIdsCore(resolvedDid, wProps)
+                : Array.Empty<uint>();
+
+            lock (_primerCacheLock)
+            {
+                _itemResolveFailures.Remove(itemIid);
+                if (_itemActionDidCache.Count >= MaxItemActionDidCacheEntries)
+                    _itemActionDidCache.Clear();
+                _itemActionDidCache[itemIid] = resolvedDid;
+
+                if (fallbackTimers.Length > 0 &&
+                    (!_cooldownTimerCache.TryGetValue(resolvedDid, out uint[]? existingTimers) || existingTimers.Length == 0))
+                {
+                    if (_cooldownTimerCache.Count >= MaxCooldownTimerCacheEntries)
+                        _cooldownTimerCache.Clear();
+                    _cooldownTimerCache[resolvedDid] = fallbackTimers;
+                }
+            }
+        }
+    }
+
     private uint LookupTargetActionDid(int bar1, int slot1, int spellDid)
     {
         if (QuickRespikeResolver.HasValidHotbar(bar1, slot1))
@@ -629,38 +834,81 @@ internal sealed class Dh5TimerEngine : IDisposable
                 uint targetSlot = (uint)(slot1 - 1);
                 foreach (IHotbarSlot? slot in hotbars)
                 {
-                    if (slot is not null && slot.Bar == targetBar && slot.Slot == targetSlot && slot.ReferenceDid > 0 && slot.ShortcutType != 18)
+                    if (slot is null || slot.Bar != targetBar || slot.Slot != targetSlot || slot.ShortcutType == 18)
+                        continue;
+                    if (slot.ReferenceDid > 0)
                         return slot.ReferenceDid;
+                    if (slot.ItemIid > 0)
+                    {
+                        lock (_primerCacheLock)
+                        {
+                            if (_itemActionDidCache.TryGetValue(slot.ItemIid, out uint cachedDid) && cachedDid > 0u)
+                                return cachedDid;
+                        }
+                    }
                 }
             }
         }
         return spellDid > 0 ? unchecked((uint)spellDid) : 0u;
     }
 
-    private void InvalidateHotbarCache()
+    private void ResetPrimerAndHotbarCaches(bool clearSessionCaches)
     {
         lock (_primerCacheLock)
         {
+            if (clearSessionCaches)
+            {
+                _cooldownTimerCache.Clear();
+                _itemActionDidCache.Clear();
+                _cachedHotbarMap = null;
+            }
+            _itemResolveFailures.Clear();
             _hotbarMapDirty = true;
+            _emptyHotbarChecksRemaining = MaxEmptySeedChecks;
+            _nextEmptyHotbarRetryAt = 0;
         }
+    }
+
+    private void InvalidateHotbarCache()
+    {
+        ResetPrimerAndHotbarCaches(clearSessionCaches: false);
+        ResetLearnedCooldownState(clearTimers: true);
     }
 
     private IHotbarSlot[]? GetCachedHotbarMap(bool forceRefresh = false)
     {
         lock (_primerCacheLock)
         {
-            if (!forceRefresh && !_hotbarMapDirty && _cachedHotbarMap is not null)
+            if (!forceRefresh && !_hotbarMapDirty && _cachedHotbarMap is not null &&
+                (_cachedHotbarMap.Length > 0 || _emptyHotbarChecksRemaining <= 0 || Now < _nextEmptyHotbarRetryAt))
+            {
                 return _cachedHotbarMap;
+            }
         }
         try
         {
             IHotbarSlot[]? fresh = _data.GetHotbarMap();
             lock (_primerCacheLock)
             {
-                _cachedHotbarMap = fresh;
-                _hotbarMapDirty = false;
+                if (fresh is { Length: > 0 })
+                {
+                    _cachedHotbarMap = fresh;
+                    _hotbarMapDirty = false;
+                    _emptyHotbarChecksRemaining = 0;
+                    _nextEmptyHotbarRetryAt = 0;
+                }
+                else
+                {
+                    _cachedHotbarMap = fresh ?? Array.Empty<IHotbarSlot>();
+                    _hotbarMapDirty = false;
+                    if (!forceRefresh && _emptyHotbarChecksRemaining > 0)
+                    {
+                        _emptyHotbarChecksRemaining--;
+                        _nextEmptyHotbarRetryAt = Now + 0.9;
+                    }
+                }
+                return _cachedHotbarMap;
             }
-            return fresh;
         }
         catch (Exception ex)
         {
@@ -692,12 +940,33 @@ internal sealed class Dh5TimerEngine : IDisposable
 
         foreach (var (bar, slot, did) in targets)
         {
+            if (!QuickRespikeResolver.HasValidHotbar(bar, slot) && did <= 0) continue;
             uint actionDid = LookupTargetActionDid(bar, slot, did);
-            if (actionDid == 0u) continue;
-            foreach (uint timerPropId in ResolveCooldownTimerPropertyIds(actionDid))
+            if (actionDid != 0u)
             {
-                if (timerPropId != 0u && seen.Add(timerPropId) && result.Count < 32)
-                    result.Add(timerPropId);
+                foreach (uint timerPropId in ResolveCooldownTimerPropertyIds(actionDid))
+                {
+                    if (timerPropId != 0u && seen.Add(timerPropId) && result.Count < 32)
+                        result.Add(timerPropId);
+                }
+            }
+
+            if (_learnedCooldownTimers.TryGetValue((bar, slot, actionDid), out uint[]? learned))
+            {
+                foreach (uint timerPropId in learned)
+                {
+                    if (timerPropId != 0u && seen.Add(timerPropId) && result.Count < 32)
+                        result.Add(timerPropId);
+                }
+            }
+            if (bar > 0 && slot > 0 && actionDid != 0u &&
+                _learnedCooldownTimers.TryGetValue((bar, slot, 0u), out uint[]? learnedBySlot))
+            {
+                foreach (uint timerPropId in learnedBySlot)
+                {
+                    if (timerPropId != 0u && seen.Add(timerPropId) && result.Count < 32)
+                        result.Add(timerPropId);
+                }
             }
         }
         return result;
@@ -706,20 +975,37 @@ internal sealed class Dh5TimerEngine : IDisposable
     private bool TryGetTargetCooldownRemaining(int bar1, int slot1, int spellDid, out double remainingSeconds)
     {
         remainingSeconds = 0.0;
+        if (!QuickRespikeResolver.HasValidHotbar(bar1, slot1) && spellDid <= 0) return false;
         uint actionDid = LookupTargetActionDid(bar1, slot1, spellDid);
-        if (actionDid == 0u) return false;
-        uint[] timerPropIds = ResolveCooldownTimerPropertyIds(actionDid);
-        if (timerPropIds.Length == 0) return false;
+
+        uint[] staticTimers = actionDid != 0u ? ResolveCooldownTimerPropertyIds(actionDid) : Array.Empty<uint>();
+        _learnedCooldownTimers.TryGetValue((bar1, slot1, actionDid), out uint[]? learnedTimers);
+        uint[]? learnedSlotTimers = null;
+        if (bar1 > 0 && slot1 > 0 && actionDid != 0u)
+            _learnedCooldownTimers.TryGetValue((bar1, slot1, 0u), out learnedSlotTimers);
+
+        if (staticTimers.Length == 0 && (learnedTimers is null || learnedTimers.Length == 0) &&
+            (learnedSlotTimers is null || learnedSlotTimers.Length == 0))
+        {
+            return false;
+        }
 
         IReadOnlyDictionary<uint, double> expiries = Volatile.Read(ref _publishedTimerExpiries);
         if (expiries.Count == 0) return false;
 
         double maxExpiry = 0.0;
-        foreach (uint propId in timerPropIds)
+        static void ScanMax(uint[]? ids, IReadOnlyDictionary<uint, double> map, ref double maxExp)
         {
-            if (expiries.TryGetValue(propId, out double exp) && double.IsFinite(exp) && exp > maxExpiry)
-                maxExpiry = exp;
+            if (ids is null) return;
+            foreach (uint propId in ids)
+            {
+                if (map.TryGetValue(propId, out double exp) && double.IsFinite(exp) && exp > maxExp)
+                    maxExp = exp;
+            }
         }
+        ScanMax(staticTimers, expiries, ref maxExpiry);
+        ScanMax(learnedTimers, expiries, ref maxExpiry);
+        ScanMax(learnedSlotTimers, expiries, ref maxExpiry);
         if (maxExpiry <= 0.0) return false;
 
         double? serverTs = SafeGetServerTimestamp();
@@ -735,6 +1021,264 @@ internal sealed class Dh5TimerEngine : IDisposable
         return false;
     }
 
+    private static bool IsConfiguredHotbarSlot(Settings s, int bar1, int slot1)
+    {
+        if (!QuickRespikeResolver.HasValidHotbar(bar1, slot1)) return false;
+        return (s.CrimsoniteBar == bar1 && s.CrimsoniteSlot == slot1) ||
+               (s.GildleafBar == bar1 && s.GildleafSlot == slot1) ||
+               (s.CeruleiteBar == bar1 && s.CeruleiteSlot == slot1) ||
+               (s.QuickRespikeBar == bar1 && s.QuickRespikeSlot == slot1);
+    }
+
+    private Task HandleHotbarUsageAsync(IHotbarSlot? slot)
+    {
+        if (_disposed || slot is null || slot.ShortcutType == 18 || slot.Bar >= 20 || slot.Slot >= 10)
+            return Task.CompletedTask;
+        int bar1 = (int)slot.Bar + 1;
+        int slot1 = (int)slot.Slot + 1;
+        Settings s = ReadSettingsSnapshot();
+        if (!IsConfiguredHotbarSlot(s, bar1, slot1)) return Task.CompletedTask;
+        if (slot.ItemIid != 0)
+        {
+            lock (_primerCacheLock) _itemResolveFailures.Remove(slot.ItemIid);
+        }
+        uint actionDid = slot.ReferenceDid > 0 ? slot.ReferenceDid : LookupTargetActionDid(bar1, slot1, 0);
+        ScheduleCooldownLearnProbe(bar1, slot1, actionDid);
+        return Task.CompletedTask;
+    }
+
+    private void ResetLearnedCooldownState(bool clearTimers)
+    {
+        CancellationTokenSource? cts;
+        lock (_learnProbeLock)
+        {
+            _learnSessionEpoch++;
+            cts = _activeLearnProbeCts;
+            _activeLearnProbeCts = null;
+            if (clearTimers)
+                _learnedCooldownTimers.Clear();
+        }
+        try { cts?.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    private void ScheduleCooldownLearnProbe(int bar1, int slot1, uint actionDid)
+    {
+        if (_disposed) return;
+        if (actionDid != 0u && ResolveCooldownTimerPropertyIds(actionDid).Length > 0) return;
+        if (_learnedCooldownTimers.ContainsKey((bar1, slot1, actionDid))) return;
+        if (bar1 > 0 && slot1 > 0 && actionDid != 0u && _learnedCooldownTimers.ContainsKey((bar1, slot1, 0u))) return;
+
+        ulong charId = Snapshot().CharacterId ?? 0UL;
+        if (charId == 0UL)
+        {
+            try { charId = _data.GetCurrentCharacterId() ?? 0UL; }
+            catch (Exception) { charId = 0UL; }
+        }
+        if (charId == 0UL) return;
+
+        CancellationTokenSource? previousCts;
+        CancellationTokenSource? probeCts = null;
+        CancellationToken probeToken = default;
+        long epoch;
+        lock (_learnProbeLock)
+        {
+            if (_disposed) return;
+            previousCts = _activeLearnProbeCts;
+            _activeLearnProbeCts = null;
+            try
+            {
+                probeCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+                probeToken = probeCts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                probeCts?.Dispose();
+                probeCts = null;
+            }
+            _activeLearnProbeCts = probeCts;
+            epoch = _learnSessionEpoch;
+        }
+        try { previousCts?.Cancel(); } catch (ObjectDisposedException) { }
+        if (probeCts is null) return;
+
+        _ = RunCooldownLearnProbeAsync(bar1, slot1, actionDid, charId, epoch, probeCts, probeToken);
+    }
+
+    private async Task RunCooldownLearnProbeAsync(
+        int bar1,
+        int slot1,
+        uint actionDid,
+        ulong charId,
+        long epoch,
+        CancellationTokenSource probeCts,
+        CancellationToken ct)
+    {
+        try
+        {
+            if (_disposed || ct.IsCancellationRequested) return;
+            IEntity? self = await SafeGetCurrentCharacterAsync().ConfigureAwait(false);
+            if (_disposed || ct.IsCancellationRequested || self is null || self.IsDeleted) return;
+
+            Dictionary<uint, double> preCastTimers = CollectCooldownDoubleProperties(self);
+
+            int[] delaysMs = { CooldownLearnFirstProbeDelayMs, CooldownLearnSecondProbeDelayMs };
+            foreach (int delayMs in delaysMs)
+            {
+                if (_disposed || ct.IsCancellationRequested) return;
+                try
+                {
+                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+                if (_disposed || ct.IsCancellationRequested) return;
+
+                ulong? curChar = null;
+                try { curChar = _data.GetCurrentCharacterId(); }
+                catch (Exception) { }
+                if (!curChar.HasValue || curChar.Value != charId) return;
+
+                if (self.IsDeleted)
+                {
+                    self = await SafeGetCurrentCharacterAsync().ConfigureAwait(false);
+                    if (_disposed || ct.IsCancellationRequested || self is null || self.IsDeleted) return;
+                }
+
+                if (!await SafeUpdateEntityAsync(self).ConfigureAwait(false)) continue;
+                if (_disposed || ct.IsCancellationRequested || self.IsDeleted) return;
+
+                double? serverTs = SafeGetServerTimestamp();
+                if (!serverTs.HasValue || !double.IsFinite(serverTs.Value) || serverTs.Value <= 0.0)
+                    continue;
+
+                Dictionary<uint, double> postTimers = CollectCooldownDoubleProperties(self);
+                var jumped = new List<(uint PropId, double EndsAt)>(4);
+                foreach (var (propId, val) in postTimers)
+                {
+                    if (val <= serverTs.Value + CooldownReadinessToleranceSeconds ||
+                        val > serverTs.Value + MaxLearnedCooldownDurationSeconds)
+                    {
+                        continue;
+                    }
+                    if (!preCastTimers.TryGetValue(propId, out double preVal) ||
+                        val > preVal + CooldownReadinessToleranceSeconds)
+                    {
+                        jumped.Add((propId, val));
+                    }
+                }
+
+                if (jumped.Count > 0 && !ct.IsCancellationRequested && !_disposed)
+                {
+                    jumped.Sort(static (a, b) =>
+                    {
+                        int cmp = b.EndsAt.CompareTo(a.EndsAt);
+                        return cmp != 0 ? cmp : a.PropId.CompareTo(b.PropId);
+                    });
+                    int count = Math.Min(jumped.Count, 8);
+                    uint[] learnedArr = new uint[count];
+                    for (int i = 0; i < count; i++)
+                        learnedArr[i] = jumped[i].PropId;
+
+                    lock (_gate)
+                    {
+                        if (_disposed || ct.IsCancellationRequested || (_character.HasValue && _character.Value != charId))
+                            return;
+                        lock (_learnProbeLock)
+                        {
+                            if (_disposed || ct.IsCancellationRequested || _learnSessionEpoch != epoch)
+                                return;
+                            if (_learnedCooldownTimers.Count >= MaxLearnedCooldownTimerEntries)
+                                _learnedCooldownTimers.Clear();
+                            _learnedCooldownTimers[(bar1, slot1, actionDid)] = learnedArr;
+                        }
+
+                        IReadOnlyDictionary<uint, double> currentExpiries = Volatile.Read(ref _publishedTimerExpiries);
+                        var merged = new Dictionary<uint, double>(currentExpiries.Count + learnedArr.Length);
+                        foreach (var kv in currentExpiries) merged[kv.Key] = kv.Value;
+                        foreach (uint pid in learnedArr)
+                        {
+                            if (postTimers.TryGetValue(pid, out double exp))
+                                merged[pid] = exp;
+                        }
+                        Volatile.Write(ref _publishedTimerExpiries, merged);
+                    }
+                    return;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogRateLimited("cooldown-learn", ex);
+        }
+        finally
+        {
+            lock (_learnProbeLock)
+            {
+                if (ReferenceEquals(_activeLearnProbeCts, probeCts))
+                    _activeLearnProbeCts = null;
+            }
+            try { probeCts.Dispose(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private Dictionary<uint, double> CollectCooldownDoubleProperties(IEntity entity)
+    {
+        IPropertyMaster? pm = null;
+        try { pm = _data.PropertyMaster; }
+        catch (Exception ex) { LogRateLimited("property-master", ex); }
+
+        var result = new Dictionary<uint, double>();
+        void Scan(IPropertyCollection? col)
+        {
+            IReadOnlyList<IProperty>? list = col?.Properties;
+            if (list is null) return;
+            foreach (IProperty? p in list)
+            {
+                if (p is null || p.PropertyId == 0u) continue;
+                if (!IsCooldownTimerDoubleProperty(p, pm)) continue;
+                double val = ((IDoubleProperty)p).DoubleValue!.Value;
+                if (!result.TryGetValue(p.PropertyId, out double existing) || val > existing)
+                    result[p.PropertyId] = val;
+            }
+        }
+
+        Scan(SafeGetCombinedProperties(entity));
+        try { Scan(entity.InstanceProperties); } catch (Exception) { }
+        try { Scan(entity.DetailedProperties); } catch (Exception) { }
+        return result;
+    }
+
+    private bool IsCooldownTimerDoubleProperty(IProperty prop, IPropertyMaster? pm)
+    {
+        if (prop is not IDoubleProperty dp || !dp.DoubleValue.HasValue || !double.IsFinite(dp.DoubleValue.Value))
+            return false;
+
+        if (pm is not null)
+        {
+            try
+            {
+                IPropertyDefinition? def = pm.GetPropertyDefinition(prop.PropertyId);
+                if (def is not null)
+                {
+                    return def.PropertyType == CooldownTimerPropertyType ||
+                           (def.Name ?? "").Contains("CooldownTimer", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogRateLimited("property-def", ex);
+            }
+        }
+
+        return (prop.PropertyName ?? "").Contains("CooldownTimer", StringComparison.OrdinalIgnoreCase);
+    }
+
     private double? SafeGetServerTimestamp()
     {
         try { return _data.GetServerTimestamp(); }
@@ -746,6 +1290,7 @@ internal sealed class Dh5TimerEngine : IDisposable
 
     internal async Task<PrimerScanResult> ScanForPrimerSpellsAsync()
     {
+        await ResolveConfiguredItemHotbarSlotsAsync(ReadSettingsSnapshot(), forceRefreshHotbars: true).ConfigureAwait(false);
         ICharacter? buildData = Volatile.Read(ref _cachedBuildData);
         ulong? charId = Snapshot().CharacterId ?? _data.GetCurrentCharacterId();
         if (charId is > 0UL && (buildData is null || _cachedBuildDataCharId != charId.Value))
@@ -1528,6 +2073,7 @@ internal sealed class Dh5TimerEngine : IDisposable
                         {
                             // Wave 2: hydrate all 8 DDO Alchemist properties + configured primer cooldown timers (and character name concurrently if blank).
                             Settings settingsForHydration = ReadSettingsSnapshot();
+                            await ResolveConfiguredItemHotbarSlotsAsync(settingsForHydration, forceRefreshHotbars: false).ConfigureAwait(false);
                             List<uint> timerPropIds = CollectConfiguredCooldownTimerIds(settingsForHydration);
                             uint[] hydrationIds = timerPropIds.Count == 0
                                 ? AlchemistHydrationPropertyIds
@@ -1696,7 +2242,8 @@ internal sealed class Dh5TimerEngine : IDisposable
                         _cachedBuildDataCharId = 0UL;
                         Volatile.Write(ref _cachedBuildData, null);
                         Volatile.Write(ref _publishedTimerExpiries, new Dictionary<uint, double>());
-                        lock (_primerCacheLock) { _cooldownTimerCache.Clear(); _cachedHotbarMap = null; _hotbarMapDirty = true; }
+                        ResetLearnedCooldownState(clearTimers: true);
+                        ResetPrimerAndHotbarCaches(clearSessionCaches: true);
                         _inTown = false;
                         _spCurrent = null;
                         _spMax = null;
@@ -1796,6 +2343,27 @@ internal sealed class Dh5TimerEngine : IDisposable
     {
         try { return await _data.GetCurrentCharacterAsync().ConfigureAwait(false); }
         catch (Exception ex) { LogRateLimited("get-character", ex); return null; }
+    }
+
+    private async Task<IEntity?> SafeGetEntityAsync(ulong instanceId)
+    {
+        if (instanceId == 0UL) return null;
+        try { return await _data.GetEntityAsync(instanceId).ConfigureAwait(false); }
+        catch (Exception ex) { LogRateLimited("get-entity", ex); return null; }
+    }
+
+    private async Task<bool> SafeUpdateEntityAsync(IEntity entity)
+    {
+        try
+        {
+            await entity.UpdateAsync().ConfigureAwait(false);
+            return !entity.IsDeleted;
+        }
+        catch (Exception ex)
+        {
+            LogRateLimited("update-entity", ex);
+            return false;
+        }
     }
 
     private async Task<bool> SafeUpdatePropertiesAsync(IEntity entity, uint[] propertyIds)
@@ -2027,7 +2595,8 @@ internal sealed class Dh5TimerEngine : IDisposable
             _forceEffectRescan = false;
             _eventBaseStance = Reaction.Any;
             Volatile.Write(ref _publishedTimerExpiries, new Dictionary<uint, double>());
-            lock (_primerCacheLock) { _cooldownTimerCache.Clear(); _cachedHotbarMap = null; _hotbarMapDirty = true; }
+            ResetLearnedCooldownState(clearTimers: true);
+            ResetPrimerAndHotbarCaches(clearSessionCaches: true);
             if (!character.HasValue || character == 0)
             {
                 _cachedBuildDataCharId = 0UL;
@@ -2275,10 +2844,13 @@ internal sealed class Dh5TimerEngine : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            ResetLearnedCooldownState(clearTimers: true);
+            try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
             unregisterChat = _chatRegistered;
             _chatRegistered = false;
             _timer.Dispose();
             _saveTimer.Dispose();
+            _disposeCts.Dispose();
             while (_events.TryDequeue(out _)) { }
             _effects.Clear();
             _effectsSeededForCharId = 0;

@@ -304,6 +304,26 @@ internal static class Program
         Assert(unconfiguredRes == (PrimerColor.None, 0, 0, 0, "unconfigured") && !QuickRespikeResolver.HasTarget(unconfiguredRes),
             "QuickRespikeResolver reports unconfigured when enabled without any target");
 
+        var hotbarClickyCfg = new Settings
+        {
+            QuickRespikeEnabled = true,
+            CrimsoniteBar = 20,
+            CrimsoniteSlot = 10,
+            GildleafBar = 4,
+            GildleafSlot = 1,
+            CeruleiteBar = 1,
+            CeruleiteSlot = 1,
+            QuickRespikeBar = 21, // out of range; Validate() clamps to 20
+            QuickRespikeSlot = 11 // out of range; Validate() clamps to 10
+        };
+        hotbarClickyCfg.Validate();
+        Assert(hotbarClickyCfg.QuickRespikeBar == 20 && hotbarClickyCfg.QuickRespikeSlot == 10 &&
+               QuickRespikeResolver.Resolve(hotbarClickyCfg, Reaction.Verdanite) == (PrimerColor.Crimsonite, 20, 10, 0, "primer:Crimsonite") &&
+               QuickRespikeResolver.Resolve(hotbarClickyCfg, Reaction.Orchidium) == (PrimerColor.Gildleaf, 4, 1, 0, "primer:Gildleaf") &&
+               QuickRespikeResolver.Resolve(hotbarClickyCfg, Reaction.Pyrite) == (PrimerColor.Ceruleite, 1, 1, 0, "primer:Ceruleite") &&
+               QuickRespikeResolver.HasValidHotbar(20, 10) && !QuickRespikeResolver.HasValidHotbar(21, 10) && !QuickRespikeResolver.HasValidHotbar(1, 0),
+            "QuickRespikeResolver supports hotbar-only item/clicky targets (SpellDid==0) and enforces 1..20 / 1..10 bounds");
+
         // HotkeyChord parsing, normalization & matching
         Assert(HotkeyChord.Normalize("ctrl + shift + r") == "Ctrl+Shift+R" &&
                HotkeyChord.Normalize("SHIFT+CONTROL+r") == "Ctrl+Shift+R" &&

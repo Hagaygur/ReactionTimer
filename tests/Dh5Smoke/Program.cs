@@ -876,8 +876,25 @@ internal static class Program
             Require(slaTimers.SequenceEqual(new uint[] { 0x1000BEE9u, 0x10001DCEu, 0x10001DCFu }) &&
                     wrapperTimers.SequenceEqual(new uint[] { 0x1000BEE9u, 0x10001DCEu, 0x10001DCFu }),
                 "ResolveCooldownTimerPropertyIds preserved SLA Timer1 (0x1000BEE9) over spellbook Timer1 (0x1000BE89) while inheriting shared Timer2/Timer3");
+
+            // 3e. Multi-selector spells: Spell_Selector (0x10002CB1) -> Spell_Master & Spell_Choice_Array (0x10002CB2) -> choices -> Spell_Master
+            uint[] foxTimers = (uint[])resolveCdMethod.Invoke(engine, new object[] { 0x70032F68u })!;
+            uint[] evoSelTimers = (uint[])resolveCdMethod.Invoke(engine, new object[] { 0x70032B82u })!;
+            uint[] resistTimers = (uint[])resolveCdMethod.Invoke(engine, new object[] { 0x70005E2Bu })!;
+            uint[] arrChoiceTimers = (uint[])resolveCdMethod.Invoke(engine, new object[] { 0x70005E2Eu })!;
+            uint[] slaWithSelectorTimers = (uint[])resolveCdMethod.Invoke(engine, new object[] { 0x70040150u })!;
+            Require(foxTimers.SequenceEqual(new uint[] { 0x1000BEE1u, 0x10001DCEu, 0x10001DCFu }) &&
+                    evoSelTimers.SequenceEqual(new uint[] { 0x1000BEE1u, 0x10001DCEu, 0x10001DCFu }),
+                "ResolveCooldownTimerPropertyIds resolved Spell_Selector (0x10002CB1) -> Spell_Master timers for 0x70032F68 & 0x70032B82");
+            Require(resistTimers.SequenceEqual(new uint[] { 0x1000AAA1u, 0x1000AAA2u, 0x1000AAA3u }) &&
+                    arrChoiceTimers.SequenceEqual(new uint[] { 0x1000AAA1u, 0x1000AAA2u, 0x1000AAA3u }),
+                "ResolveCooldownTimerPropertyIds resolved Spell_Choice_Array (0x10002CB2) directly and via Spell_Array (0x100011AD) for 0x70005E2B & 0x70005E2E");
+            Require(slaWithSelectorTimers.SequenceEqual(new uint[] { 0x1000BEE9u, 0x10001DCEu, 0x10001DCFu }),
+                "ResolveCooldownTimerPropertyIds never clobbers active SLA Timer1 (0x1000BEE9) when Spell_Selector/Spell_Choice_Array also exist");
+
             mockState.UseMidSessionFallbackScenario = false;
             Require(mockState.HotbarChangeHandler is not null, "Engine subscribed to OnHotbarChange for dirty-flag hotbar refresh");
+            Require(mockState.HotbarUsageHandler is not null, "Engine subscribed to OnHotbarUsage for passive cooldown timer learning");
             object hbChangeArgs = Activator.CreateInstance(sdkAsm.GetType("VoK.Sdk.Ddo.HotbarChangeArgs")!, 2u, 3u)!;
             await (Task)mockState.HotbarChangeHandler!.DynamicInvoke(hbChangeArgs)!;
 
@@ -891,6 +908,176 @@ internal static class Program
             Require(resolvedHotbarDid == 0x70032B30u && resolvedHotbarDidCached == 0x70032B30u &&
                     hbCallsAfterFirst == hbCallsBefore + 1 && mockState.GetHotbarMapCallCount == hbCallsAfterFirst,
                 "OnHotbarChange refreshed hotbar map once and LookupTargetActionDid prioritized live hotbar slot ReferenceDid (0x70032B30) with 0 steady-state GetHotbarMap() polling");
+
+            // 3f. Hotbar ItemIid > 0 && ReferenceDid == 0 item/clicky resolution, direct WeeniePropertyCollection timer seeding, caching & hydration
+            mockState.EnableV124HotbarSlots = true;
+            await (Task)mockState.HotbarChangeHandler!.DynamicInvoke(hbChangeArgs)!;
+            var itemSettings = engineType.GetMethod("GetSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
+            itemSettings.GetType().GetProperty("CrimsoniteBar")!.SetValue(itemSettings, 4);
+            itemSettings.GetType().GetProperty("CrimsoniteSlot")!.SetValue(itemSettings, 1); // ItemIid=0xCAFE0001 -> UsageUsableAction 0x70055002 -> Timer1 0x1000F201
+            itemSettings.GetType().GetProperty("CrimsoniteSpellDid")!.SetValue(itemSettings, 0);
+            itemSettings.GetType().GetProperty("QuickRespikeBar")!.SetValue(itemSettings, 4);
+            itemSettings.GetType().GetProperty("QuickRespikeSlot")!.SetValue(itemSettings, 2); // ItemIid=0xCAFE0002 -> WeenieId 0x70055010 direct WeeniePropertyCollection Timer1 0x1000F202
+            itemSettings.GetType().GetProperty("QuickRespikeSpellDid")!.SetValue(itemSettings, 0);
+            engineType.GetMethod("SaveSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, new[] { itemSettings });
+
+            mockState.HydratedPropertyIds.Clear();
+            mockState.GetEntityAsyncCallCount = 0;
+            mockState.ItemClickyCooldownExpiry = 1007.0;
+            mockState.ServerTimestamp = 1000.0;
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+            int entityCallsAfterTick1 = mockState.GetEntityAsyncCallCount;
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+            Require(entityCallsAfterTick1 == 2 && mockState.GetEntityAsyncCallCount == 2 &&
+                    mockState.HydratedPropertyIds.Contains(0x1000F201u) &&
+                    mockState.HydratedPropertyIds.Contains(0x1000F202u),
+                $"Hotbar ItemIid>0 && ReferenceDid==0 resolved via GetEntityAsync once (cached, calls={mockState.GetEntityAsyncCallCount}) and hydrated both UsageUsableAction (0x1000F201) and direct WeeniePropertyCollection (0x1000F202) timers");
+
+            mockState.LastHotbarInvoke = null;
+            object?[] itemFallbackArgs = new object?[] { null };
+            bool itemFellBack = (bool)tryInvokeMethod.Invoke(engine, itemFallbackArgs)!;
+            string itemFbMsg = (string)(itemFallbackArgs[0] ?? "");
+            Require(itemFellBack && mockState.LastHotbarInvoke == (3u, 1u) &&
+                    itemFbMsg.Contains("Crimsonite on cooldown (7.0s)", StringComparison.Ordinal),
+                $"Hotbar item/clicky detected Crimsonite cooldown (7.0s) and fell back to ready generic item clicky ({itemFbMsg})");
+
+            // Now clear generic fallback -> cooling-down Crimsonite item/clicky must be blocked cleanly
+            itemSettings.GetType().GetProperty("QuickRespikeBar")!.SetValue(itemSettings, 0);
+            itemSettings.GetType().GetProperty("QuickRespikeSlot")!.SetValue(itemSettings, 0);
+            engineType.GetMethod("SaveSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, new[] { itemSettings });
+            mockState.LastHotbarInvoke = null;
+            object?[] itemCdArgs = new object?[] { null };
+            bool itemBlocked = (bool)tryInvokeMethod.Invoke(engine, itemCdArgs)!;
+            string itemCdMsg = (string)(itemCdArgs[0] ?? "");
+            Require(!itemBlocked && mockState.LastHotbarInvoke is null &&
+                    itemCdMsg.Contains("Crimsonite Quick Re-Spike on cooldown", StringComparison.Ordinal) &&
+                    itemCdMsg.Contains("7.0s", StringComparison.Ordinal),
+                $"Hotbar item/clicky Quick Re-Spike blocked cleanly while on cooldown ({itemCdMsg})");
+            mockState.ItemClickyCooldownExpiry = 0.0;
+
+            // Transient login-tick null from GetEntityAsync must NOT negative-cache 0u:
+            // Bar 4 Slot 3 (ItemIid=0xCAFE0003) returns null on tick 1, resolves on tick 2, and makes 0 calls on tick 3.
+            // Ghost Bar 4 Slot 4 (ItemIid=0xCAFE0099) always returns null and stops polling after <= 5 attempts!
+            mockState.FailFirstGetEntityForCafe0003 = true;
+            itemSettings.GetType().GetProperty("CrimsoniteBar")!.SetValue(itemSettings, 4);
+            itemSettings.GetType().GetProperty("CrimsoniteSlot")!.SetValue(itemSettings, 3);
+            itemSettings.GetType().GetProperty("QuickRespikeBar")!.SetValue(itemSettings, 4);
+            itemSettings.GetType().GetProperty("QuickRespikeSlot")!.SetValue(itemSettings, 4);
+            engineType.GetMethod("SaveSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, new[] { itemSettings });
+            mockState.GetEntityAsyncCallCount = 0;
+            mockState.HydratedPropertyIds.Clear();
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!; // Tick 1: 0xCAFE0003 transient null, 0xCAFE0099 null (2 calls)
+            int callsTick1 = mockState.GetEntityAsyncCallCount;
+            mockState.HydratedPropertyIds.Clear();
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!; // Tick 2: 0xCAFE0003 retries & resolves 0x70055002 -> 0x1000F201; 0xCAFE0099 null (4 calls)
+            int callsTick2 = mockState.GetEntityAsyncCallCount;
+            bool resolvedAfterTransientNull = mockState.HydratedPropertyIds.Contains(0x1000F201u);
+            for (int extraTick = 0; extraTick < 5; extraTick++)
+            {
+                engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+                await (Task)tickMethod.Invoke(engine, null)!;
+            }
+            int callsAfterCap = mockState.GetEntityAsyncCallCount;
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+            Require(callsTick1 == 2 && callsTick2 == 4 && resolvedAfterTransientNull &&
+                    callsAfterCap == 7 && mockState.GetEntityAsyncCallCount == 7,
+                $"Transient null GetEntityAsync retried & resolved on tick 2 (0x1000F201 hydrated), cached with 0 steady-state calls, and capped ghost-slot retries at 5 (total calls={mockState.GetEntityAsyncCallCount})");
+
+            // 3g. Passive post-cast UpdateAsync cooldown timer learning fallback when static .dat timers are empty
+            var learnSettings = engineType.GetMethod("GetSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
+            learnSettings.GetType().GetProperty("CrimsoniteBar")!.SetValue(learnSettings, 6);
+            learnSettings.GetType().GetProperty("CrimsoniteSlot")!.SetValue(learnSettings, 1); // ReferenceDid=0x70066001 (0 static .dat timers)
+            learnSettings.GetType().GetProperty("CrimsoniteSpellDid")!.SetValue(learnSettings, 0);
+            learnSettings.GetType().GetProperty("QuickRespikeBar")!.SetValue(learnSettings, 0);
+            learnSettings.GetType().GetProperty("QuickRespikeSlot")!.SetValue(learnSettings, 0);
+            engineType.GetMethod("SaveSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, new[] { learnSettings });
+            await (Task)mockState.HotbarChangeHandler!.DynamicInvoke(hbChangeArgs)!;
+
+            mockState.HydratedPropertyIds.Clear();
+            mockState.UpdateAsyncCallCount = 0;
+            mockState.LearnedTimerActiveAfterUpdate = false;
+            mockState.LearnedCooldownExpiry = 1008.0;
+            mockState.ServerTimestamp = 1000.0;
+            object usageSlot = DynamicMock.CreateCustom(sdkAsm.GetType("VoK.Sdk.Ddo.IHotbarSlot")!, (mi, _) => mi.Name switch
+            {
+                "get_Bar" => 5u,
+                "get_Slot" => 0u,
+                "get_ItemIid" => 0UL,
+                "get_ReferenceDid" => 0x70066001u,
+                "get_ShortcutType" => 1u,
+                _ => null
+            });
+            await (Task)mockState.HotbarUsageHandler!.DynamicInvoke(usageSlot)!;
+            var learnDeadline = DateTime.UtcNow.AddSeconds(3);
+            while (mockState.UpdateAsyncCallCount == 0 && DateTime.UtcNow < learnDeadline)
+                await Task.Delay(25);
+            await Task.Delay(50); // allow probe to finish caching learned timer
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+            Require(mockState.UpdateAsyncCallCount >= 1 &&
+                    mockState.HydratedPropertyIds.Contains(0x1000F301u) &&
+                    !mockState.HydratedPropertyIds.Contains(0x00001234u) &&
+                    !mockState.HydratedPropertyIds.Contains(0x10005678u) &&
+                    !mockState.HydratedPropertyIds.Contains(0x1000F398u) &&
+                    !mockState.HydratedPropertyIds.Contains(0x1000F399u),
+                $"Post-cast UpdateAsync learned 0x1000F301 while rejecting 0x10005678 stat/coord, 0x00001234 metric, <=0.05s, and >3600s outliers (UpdateAsync calls={mockState.UpdateAsyncCallCount})");
+
+            mockState.LastHotbarInvoke = null;
+            object?[] learnCdArgs = new object?[] { null };
+            bool learnBlocked = (bool)tryInvokeMethod.Invoke(engine, learnCdArgs)!;
+            string learnCdMsg = (string)(learnCdArgs[0] ?? "");
+            Require(!learnBlocked && mockState.LastHotbarInvoke is null &&
+                    learnCdMsg.Contains("8.0s", StringComparison.Ordinal),
+                $"Learned post-cast cooldown timer blocked cooling-down Quick Re-Spike ({learnCdMsg})");
+
+            // Verify PropertyMaster PropertyType == 13 learning (even without 'CooldownTimer' substring) + OnHotbarChange probe cancellation
+            await (Task)mockState.HotbarChangeHandler!.DynamicInvoke(hbChangeArgs)!;
+            mockState.UseMockPropertyMaster = true;
+            mockState.UpdateAsyncCallCount = 0;
+            mockState.LearnedTimerActiveAfterUpdate = false;
+            mockState.LearnedCooldownExpiry = 1006.0;
+            mockState.ServerTimestamp = 1000.0;
+            // Launch probe then immediately fire OnHotbarChange -> cancelled probe must NOT leak into _learnedCooldownTimers
+            await (Task)mockState.HotbarUsageHandler!.DynamicInvoke(usageSlot)!;
+            await (Task)mockState.HotbarChangeHandler!.DynamicInvoke(hbChangeArgs)!;
+            await Task.Delay(360);
+            mockState.HydratedPropertyIds.Clear();
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+            Require(mockState.UpdateAsyncCallCount == 0 && !mockState.HydratedPropertyIds.Contains(0x1000F302u),
+                "OnHotbarChange cancelled in-flight post-cast learn probe with 0 stale timer leaks");
+
+            // Now let PropertyMaster PropertyType == 13 probe complete cleanly -> learns 0x1000F302 ('Timer_Spell_Custom') and rejects 0x10005678 (PropertyType == 5)
+            await (Task)mockState.HotbarUsageHandler!.DynamicInvoke(usageSlot)!;
+            var pmLearnDeadline = DateTime.UtcNow.AddSeconds(3);
+            while (mockState.UpdateAsyncCallCount == 0 && DateTime.UtcNow < pmLearnDeadline)
+                await Task.Delay(25);
+            await Task.Delay(50);
+            mockState.HydratedPropertyIds.Clear();
+            engineType.GetField("_nextScan", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(engine, 0d);
+            await (Task)tickMethod.Invoke(engine, null)!;
+            Require(mockState.HydratedPropertyIds.Contains(0x1000F302u) &&
+                    !mockState.HydratedPropertyIds.Contains(0x10005678u),
+                "Post-cast UpdateAsync learned PropertyMaster PropertyType==13 timer (0x1000F302 'Timer_Spell_Custom') and rejected PropertyType==5 stat (0x10005678)");
+            mockState.UseMockPropertyMaster = false;
+
+            // Restore Crimsonite settings to expectedOuterCrimsoniteDid for subsequent hotkey & character-swap checks
+            mockState.EnableV124HotbarSlots = false;
+            mockState.LearnedTimerActiveAfterUpdate = false;
+            mockState.LearnedCooldownExpiry = 0.0;
+            await (Task)mockState.HotbarChangeHandler!.DynamicInvoke(hbChangeArgs)!;
+            var restoredSettings = engineType.GetMethod("GetSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, null)!;
+            restoredSettings.GetType().GetProperty("CrimsoniteBar")!.SetValue(restoredSettings, 0);
+            restoredSettings.GetType().GetProperty("CrimsoniteSlot")!.SetValue(restoredSettings, 0);
+            restoredSettings.GetType().GetProperty("CrimsoniteSpellDid")!.SetValue(restoredSettings, expectedOuterCrimsoniteDid);
+            restoredSettings.GetType().GetProperty("QuickRespikeBar")!.SetValue(restoredSettings, 5);
+            restoredSettings.GetType().GetProperty("QuickRespikeSlot")!.SetValue(restoredSettings, 2);
+            engineType.GetMethod("SaveSettings", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(engine, new[] { restoredSettings });
 
             // Test KeyDown/KeyUp rising-edge hotkey dispatch, Win+Key/KeyUp rejection, and capture suppression
             Require(mockState.KeyDownHandler is not null && mockState.KeyUpHandler is not null,
@@ -1085,6 +1272,9 @@ internal static class Program
 
             // 5. Verify zero-jitter tabular active countdown layout in Dh5ReactionTimerUi across 12.0 -> 0.1
             VerifyZeroJitterHudLayout(pluginAsm);
+
+            // 6. Live Steam DDO .dat verification when client_gamelogic.dat is installed locally
+            VerifyLiveDdoDatCooldownTimers(pluginAsm, sdkAsm, tempDir);
         }
         finally
         {
@@ -1343,6 +1533,87 @@ internal static class Program
         Pass("RenderPrimerRow 2-digit Bar (10..20) & Slot (10) stepper columns fit cleanly at 100%/150%/200% DPI");
     }
 
+    private static void VerifyLiveDdoDatCooldownTimers(Assembly pluginAsm, Assembly sdkAsm, string tempDir)
+    {
+        const string steamDdoDir = @"C:\Steam\steamapps\common\Dungeons and Dragons Online";
+        if (!File.Exists(Path.Combine(steamDdoDir, "client_gamelogic.dat")))
+        {
+            Console.WriteLine("INFO Skipping live DDO .dat check (Steam DDO client_gamelogic.dat not present on this host).");
+            return;
+        }
+        string dh5RuntimeLog4Net = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "DungeonHelper", "current", "log4net.dll");
+        string sdkDirLog4Net = Path.Combine(Path.GetDirectoryName(sdkAsm.Location) ?? "", "log4net.dll");
+        if (!File.Exists(dh5RuntimeLog4Net) && !File.Exists(sdkDirLog4Net))
+        {
+            Console.WriteLine("INFO Skipping live DDO .dat check (DH 5 runtime log4net.dll not present on this host).");
+            return;
+        }
+
+        var pmFactoryType = sdkAsm.GetType("VoK.Sdk.Properties.PropertyMasterFactory")!;
+        var getPmMethod = pmFactoryType.GetMethod("GetPropertyMaster", new[] { typeof(string) })!;
+        object? pm = getPmMethod.Invoke(null, new object[] { steamDdoDir });
+        Require(pm is not null, "Loaded live Steam DDO PropertyMaster from C:\\Steam\\steamapps\\common\\Dungeons and Dragons Online");
+
+        try
+        {
+            var pmType = sdkAsm.GetType("VoK.Sdk.Properties.IPropertyMaster")!;
+            var getPropCol = pmType.GetMethod("GetPropertyCollection", new[] { typeof(uint) })!;
+
+            var mockState = new MockDdoState();
+            object mockEvents = DynamicMock.Create(sdkAsm.GetType("VoK.Sdk.Ddo.IDdoEventProvider")!, mockState, sdkAsm);
+            object liveData = DynamicMock.CreateCustom(sdkAsm.GetType("VoK.Sdk.Ddo.IDdoGameDataProvider")!, (mi, a) => mi.Name switch
+            {
+                "get_PropertyMaster" => pm,
+                "GetWeenieProperties" when a is { Length: 1 } =>
+                    getPropCol.Invoke(pm, new object[] { (uint)a[0]! }),
+                _ => null
+            });
+
+            var engineType = pluginAsm.GetType("VoK.ReactionTimer.Dh5TimerEngine")!;
+            string datFolder = Path.Combine(tempDir, "live-dat-engine");
+            Directory.CreateDirectory(datFolder);
+            object engine = Activator.CreateInstance(engineType, liveData, mockEvents, datFolder)!;
+            try
+            {
+                var getPropDef = pmType.GetMethod("GetPropertyDefinition", new[] { typeof(uint) })!;
+                var propDefType = sdkAsm.GetType("VoK.Sdk.Properties.IPropertyDefinition")!;
+                var propTypeGetter = propDefType.GetProperty("PropertyType")!;
+                var resolveCd = engineType.GetMethod("ResolveCooldownTimerPropertyIds", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                foreach (var (did, label) in new (uint Did, string Label)[]
+                {
+                    (0x70032F68u, "Greater Evolution - Fox"),
+                    (0x70032B82u, "Greater Evolution selector"),
+                    (0x70005E2Bu, "Resist Energy")
+                })
+                {
+                    uint[] timers = (uint[])resolveCd.Invoke(engine, new object[] { did })!;
+                    string hex = string.Join(", ", timers.Select(t => $"0x{t:X8}"));
+                    bool allType13 = timers.All(tid =>
+                    {
+                        object? def = getPropDef.Invoke(pm, new object[] { tid });
+                        return def is not null && (uint)propTypeGetter.GetValue(def)! == 13u;
+                    });
+                    Require(timers.Length == 3 && allType13,
+                        $"Live DDO .dat resolved all 3 PropertyType==13 cooldown timers for 0x{did:X8} ({label}): [{hex}]");
+                }
+
+                uint[] liveSlaTimers = (uint[])resolveCd.Invoke(engine, new object[] { 0x70032CAEu })!;
+                Require(liveSlaTimers.Length >= 1 && liveSlaTimers[0] == 0x1000BEE9u,
+                    $"Live DDO .dat preserved active Alchemist SLA Timer1 0x1000BEE9 for 0x70032CAE ([{string.Join(", ", liveSlaTimers.Select(t => $"0x{t:X8}"))}])");
+            }
+            finally
+            {
+                ((IDisposable)engine).Dispose();
+            }
+        }
+        finally
+        {
+            pmFactoryType.GetMethod("Dispose", Type.EmptyTypes)?.Invoke(null, null);
+        }
+    }
+
     private static Func<float, TMetrics> BuildMetricsDelegate<TMetrics>(MethodInfo measureTabular, Func<float, string, Vector2> measureAtPx) =>
         px => (TMetrics)measureTabular.Invoke(null, new object[] { (Func<string, Vector2>)(s => measureAtPx(px, s)) })!;
 
@@ -1468,10 +1739,36 @@ internal static class Program
     private sealed class IsolatedPluginLoadContext : AssemblyLoadContext
     {
         private readonly string _sdkPath;
-        public IsolatedPluginLoadContext(string sdkPath, bool isCollectible) : base(isCollectible: isCollectible) => _sdkPath = sdkPath;
+        private readonly string? _sdkDir;
+        private readonly string? _dh5RuntimeDir;
+
+        public IsolatedPluginLoadContext(string sdkPath, bool isCollectible) : base(isCollectible: isCollectible)
+        {
+            _sdkPath = sdkPath;
+            _sdkDir = Path.GetDirectoryName(sdkPath);
+            string candidate = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DungeonHelper", "current");
+            _dh5RuntimeDir = Directory.Exists(candidate) ? candidate : null;
+        }
+
         protected override Assembly? Load(AssemblyName assemblyName)
         {
             if (assemblyName.Name == "VoK.Sdk") return LoadFromAssemblyPath(_sdkPath);
+            if (!string.IsNullOrEmpty(assemblyName.Name))
+            {
+                string fileName = assemblyName.Name + ".dll";
+                if (_sdkDir is not null)
+                {
+                    string inSdk = Path.Combine(_sdkDir, fileName);
+                    if (File.Exists(inSdk)) return LoadFromAssemblyPath(inSdk);
+                }
+                if (_dh5RuntimeDir is not null)
+                {
+                    string inDh5 = Path.Combine(_dh5RuntimeDir, fileName);
+                    if (File.Exists(inDh5)) return LoadFromAssemblyPath(inDh5);
+                }
+            }
             return null;
         }
     }
@@ -1503,12 +1800,21 @@ internal static class Program
         public Delegate? EffectSuppressHandler;
         public Delegate? EffectUpdateHandler;
         public Delegate? HotbarChangeHandler;
+        public Delegate? HotbarUsageHandler;
         public bool ChatRemoved;
         public int GetActiveEffectsCallCount;
         public int GetHotbarMapCallCount;
         public int GetServerTimestampCallCount;
+        public int GetEntityAsyncCallCount;
+        public int UpdateAsyncCallCount;
         public double ServerTimestamp = 1000.0;
         public double CrimsoniteCooldownExpiry;
+        public double ItemClickyCooldownExpiry;
+        public double LearnedCooldownExpiry;
+        public bool LearnedTimerActiveAfterUpdate;
+        public bool UseMockPropertyMaster;
+        public bool FailFirstGetEntityForCafe0003;
+        public bool EnableV124HotbarSlots;
         public bool UseMidSessionFallbackScenario;
         public List<string> PrintedLines { get; } = new();
         public (uint Bar, uint Slot)? LastHotbarInvoke;
@@ -1570,6 +1876,7 @@ internal static class Program
                         else if (name == "get_OnEffectSuppress") _state.EffectSuppressHandler = del;
                         else if (name == "get_OnEffectUpdateDuration") _state.EffectUpdateHandler = del;
                         else if (name == "get_OnHotbarChange") _state.HotbarChangeHandler = del;
+                        else if (name == "get_OnHotbarUsage") _state.HotbarUsageHandler = del;
                     }
                     return null;
                 });
@@ -1665,8 +1972,108 @@ internal static class Program
                             "get_Value" => (object)_state.CrimsoniteCooldownExpiry,
                             _ => DefaultFor(m.ReturnType)
                         }),
+                        0x1000F201u when _state.ItemClickyCooldownExpiry > 0.0 => CreateCustom(_sdkAsm.GetType("VoK.Sdk.Properties.IDoubleProperty")!, (m, _) => m.Name switch
+                        {
+                            "get_PropertyId" => pid,
+                            "get_DoubleValue" => (double?)_state.ItemClickyCooldownExpiry,
+                            "get_Value" => (object)_state.ItemClickyCooldownExpiry,
+                            _ => DefaultFor(m.ReturnType)
+                        }),
+                        0x1000F301u when !_state.UseMockPropertyMaster && _state.LearnedTimerActiveAfterUpdate && _state.LearnedCooldownExpiry > 0.0 => CreateCustom(_sdkAsm.GetType("VoK.Sdk.Properties.IDoubleProperty")!, (m, _) => m.Name switch
+                        {
+                            "get_PropertyId" => pid,
+                            "get_PropertyName" => "CustomCooldownTimer",
+                            "get_DoubleValue" => (double?)_state.LearnedCooldownExpiry,
+                            "get_Value" => (object)_state.LearnedCooldownExpiry,
+                            _ => DefaultFor(m.ReturnType)
+                        }),
+                        0x1000F302u when _state.UseMockPropertyMaster && _state.LearnedTimerActiveAfterUpdate && _state.LearnedCooldownExpiry > 0.0 => CreateCustom(_sdkAsm.GetType("VoK.Sdk.Properties.IDoubleProperty")!, (m, _) => m.Name switch
+                        {
+                            "get_PropertyId" => pid,
+                            "get_PropertyName" => "Timer_Spell_Custom",
+                            "get_DoubleValue" => (double?)_state.LearnedCooldownExpiry,
+                            "get_Value" => (object)_state.LearnedCooldownExpiry,
+                            _ => DefaultFor(m.ReturnType)
+                        }),
                         _ => null
                     };
+                    object BuildSelfCombinedProps()
+                    {
+                        var propColType = _sdkAsm.GetType("VoK.Sdk.Properties.IPropertyCollection")!;
+                        var propType = _sdkAsm.GetType("VoK.Sdk.Properties.IProperty")!;
+                        var dblPropType = _sdkAsm.GetType("VoK.Sdk.Properties.IDoubleProperty")!;
+                        var pListType = typeof(List<>).MakeGenericType(propType);
+                        var pList = Activator.CreateInstance(pListType)!;
+                        if (_state.LearnedTimerActiveAfterUpdate && _state.LearnedCooldownExpiry > 0.0)
+                        {
+                            if (!_state.UseMockPropertyMaster)
+                            {
+                                object learnedCd = CreateCustom(dblPropType, (m, _) => m.Name switch
+                                {
+                                    "get_PropertyId" => 0x1000F301u,
+                                    "get_PropertyName" => "CustomCooldownTimer",
+                                    "get_DoubleValue" => (double?)_state.LearnedCooldownExpiry,
+                                    "get_Value" => (object)_state.LearnedCooldownExpiry,
+                                    _ => DefaultFor(m.ReturnType)
+                                });
+                                pListType.GetMethod("Add")!.Invoke(pList, new[] { learnedCd });
+                            }
+                            else
+                            {
+                                object pmType13Cd = CreateCustom(dblPropType, (m, _) => m.Name switch
+                                {
+                                    "get_PropertyId" => 0x1000F302u,
+                                    "get_PropertyName" => "Timer_Spell_Custom",
+                                    "get_DoubleValue" => (double?)_state.LearnedCooldownExpiry,
+                                    "get_Value" => (object)_state.LearnedCooldownExpiry,
+                                    _ => DefaultFor(m.ReturnType)
+                                });
+                                pListType.GetMethod("Add")!.Invoke(pList, new[] { pmType13Cd });
+                            }
+                            object nonCdLowId = CreateCustom(dblPropType, (m, _) => m.Name switch
+                            {
+                                "get_PropertyId" => 0x00001234u,
+                                "get_PropertyName" => "Position_X",
+                                "get_DoubleValue" => (double?)(_state.ServerTimestamp + 99.0),
+                                "get_Value" => (object)(_state.ServerTimestamp + 99.0),
+                                _ => DefaultFor(m.ReturnType)
+                            });
+                            object nonCdHighIdStat = CreateCustom(dblPropType, (m, _) => m.Name switch
+                            {
+                                "get_PropertyId" => 0x10005678u,
+                                "get_PropertyName" => "Character_Stat_SpellPower",
+                                "get_DoubleValue" => (double?)(_state.ServerTimestamp + 50.0),
+                                "get_Value" => (object)(_state.ServerTimestamp + 50.0),
+                                _ => DefaultFor(m.ReturnType)
+                            });
+                            object expiredCd = CreateCustom(dblPropType, (m, _) => m.Name switch
+                            {
+                                "get_PropertyId" => 0x1000F398u,
+                                "get_PropertyName" => "ExpiredCooldownTimer",
+                                "get_DoubleValue" => (double?)(_state.ServerTimestamp + 0.02),
+                                "get_Value" => (object)(_state.ServerTimestamp + 0.02),
+                                _ => DefaultFor(m.ReturnType)
+                            });
+                            object multiDayLockout = CreateCustom(dblPropType, (m, _) => m.Name switch
+                            {
+                                "get_PropertyId" => 0x1000F399u,
+                                "get_PropertyName" => "MultiDayCooldownTimer",
+                                "get_DoubleValue" => (double?)(_state.ServerTimestamp + 7200.0),
+                                "get_Value" => (object)(_state.ServerTimestamp + 7200.0),
+                                _ => DefaultFor(m.ReturnType)
+                            });
+                            pListType.GetMethod("Add")!.Invoke(pList, new[] { nonCdLowId });
+                            pListType.GetMethod("Add")!.Invoke(pList, new[] { nonCdHighIdStat });
+                            pListType.GetMethod("Add")!.Invoke(pList, new[] { expiredCd });
+                            pListType.GetMethod("Add")!.Invoke(pList, new[] { multiDayLockout });
+                        }
+                        return CreateCustom(propColType, (m, a) => m.Name switch
+                        {
+                            "get_Properties" => pList,
+                            "GetProperty" => a is { Length: 1 } ? GetMockProp((uint)a[0]!) : null,
+                            _ => DefaultFor(m.ReturnType)
+                        });
+                    }
                     object entity = CreateCustom(entityType, (mi, a) => mi.Name switch
                     {
                         "get_SpellPoints_Current" => (int?)1200,
@@ -1674,10 +2081,116 @@ internal static class Program
                         "get_Name" => _state.EntityName,
                         "get_IsDeleted" => false,
                         "UpdateProperties" => RecordHydration(a, _state),
+                        "UpdateAsync" => RecordEntityUpdateAsync(_state),
+                        "GetCombinedPropertyCollection" => BuildSelfCombinedProps(),
                         "GetProperty" => a is { Length: 1 } ? GetMockProp((uint)a[0]!) : null,
                         _ => DefaultFor(mi.ReturnType)
                     });
                     return typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(entityType).Invoke(null, new[] { entity });
+                }
+                case "GetEntityAsync":
+                {
+                    _state.GetEntityAsyncCallCount++;
+                    ulong iid = args is { Length: 1 } ? (ulong)args[0]! : 0UL;
+                    var entityType = _sdkAsm.GetType("VoK.Sdk.IEntity")!;
+                    var propColType = _sdkAsm.GetType("VoK.Sdk.Properties.IPropertyCollection")!;
+                    var u32PropType = _sdkAsm.GetType("VoK.Sdk.Properties.IUInt32Property")!;
+                    object? itemEnt = null;
+                    if (iid == 0xCAFE0001UL)
+                    {
+                        // Item with Usage_Usable_m_didAction (0x10001AE9) -> 0x70055002u
+                        object wProps = CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "GetUInt32PropertyValue" => a is { Length: 1 } && (uint)a[0]! == 0x10001AE9u ? (uint?)0x70055002u : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                        itemEnt = CreateCustom(entityType, (mi, _) => mi.Name switch
+                        {
+                            "get_InstanceId" => iid,
+                            "get_WeenieId" => (uint?)0x70055001u,
+                            "get_WeeniePropertyCollection" => wProps,
+                            "get_IsDeleted" => false,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    else if (iid == 0xCAFE0002UL)
+                    {
+                        // Item whose WeeniePropertyCollection carries 0x10001DCA directly while GetWeenieProperties(0x70055010) is unmocked/empty
+                        object directT1 = CreateCustom(u32PropType, (mi, _) => mi.Name switch
+                        {
+                            "get_PropertyId" => 0x10001DCAu,
+                            "get_UInt32Value" => (uint?)0x1000F202u,
+                            "get_Value" => (object)0x1000F202u,
+                            "get_RawUInt32" => 0x1000F202u,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                        object wProps = CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "GetProperty" => a is { Length: 1 } && (uint)a[0]! == 0x10001DCAu ? directT1 : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                        itemEnt = CreateCustom(entityType, (mi, _) => mi.Name switch
+                        {
+                            "get_InstanceId" => iid,
+                            "get_WeenieId" => (uint?)0x70055010u,
+                            "get_WeeniePropertyCollection" => wProps,
+                            "get_IsDeleted" => false,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    else if (iid == 0xCAFE0003UL)
+                    {
+                        if (_state.FailFirstGetEntityForCafe0003)
+                        {
+                            _state.FailFirstGetEntityForCafe0003 = false;
+                            itemEnt = null;
+                        }
+                        else
+                        {
+                            object wProps = CreateCustom(propColType, (mi, a) => mi.Name switch
+                            {
+                                "GetUInt32PropertyValue" => a is { Length: 1 } && (uint)a[0]! == 0x10001AE9u ? (uint?)0x70055002u : null,
+                                _ => DefaultFor(mi.ReturnType)
+                            });
+                            itemEnt = CreateCustom(entityType, (mi, _) => mi.Name switch
+                            {
+                                "get_InstanceId" => iid,
+                                "get_WeenieId" => (uint?)0x70055003u,
+                                "get_WeeniePropertyCollection" => wProps,
+                                "get_IsDeleted" => false,
+                                _ => DefaultFor(mi.ReturnType)
+                            });
+                        }
+                    }
+                    return typeof(Task).GetMethod(nameof(Task.FromResult))!.MakeGenericMethod(entityType).Invoke(null, new[] { itemEnt });
+                }
+                case "get_PropertyMaster":
+                {
+                    if (!_state.UseMockPropertyMaster) return null;
+                    var pmType = _sdkAsm.GetType("VoK.Sdk.Properties.IPropertyMaster")!;
+                    var pdType = _sdkAsm.GetType("VoK.Sdk.Properties.IPropertyDefinition")!;
+                    return CreateCustom(pmType, (mi, a) => mi.Name switch
+                    {
+                        "GetPropertyDefinition" when a is { Length: 1 } => (uint)a[0]! switch
+                        {
+                            0x1000F302u or 0x1000F398u or 0x1000F399u => CreateCustom(pdType, (dm, _) => dm.Name switch
+                            {
+                                "get_PropertyId" => (uint)a[0]!,
+                                "get_Name" => "Timer_Spell_Custom",
+                                "get_PropertyType" => 13u,
+                                _ => DefaultFor(dm.ReturnType)
+                            }),
+                            0x10005678u => CreateCustom(pdType, (dm, _) => dm.Name switch
+                            {
+                                "get_PropertyId" => 0x10005678u,
+                                "get_Name" => "Character_Stat_SpellPower",
+                                "get_PropertyType" => 5u,
+                                _ => DefaultFor(dm.ReturnType)
+                            }),
+                            _ => null
+                        },
+                        _ => DefaultFor(mi.ReturnType)
+                    });
                 }
                 case "GetServerTimestamp":
                     _state.GetServerTimestampCallCount++;
@@ -1820,7 +2333,7 @@ internal static class Program
                         midArr.SetValue(vialSlot, 1);
                         return midArr;
                     }
-                    var arr = Array.CreateInstance(slotType, 4);
+                    var arr = Array.CreateInstance(slotType, _state.EnableV124HotbarSlots ? 9 : 4);
                     // Earlier Bar 0, Slot 0 consumable item (ItemIid != 0): must be excluded even though name matches Ceruleite
                     object slotPotion = CreateCustom(slotType, (mi, _) => mi.Name switch
                     {
@@ -1864,6 +2377,59 @@ internal static class Program
                     arr.SetValue(slotWeaponSet, 1);
                     arr.SetValue(slotBlue, 2);
                     arr.SetValue(slotYellow, 3);
+                    if (_state.EnableV124HotbarSlots)
+                    {
+                        // Bar 3 (1-based Bar 4), Slot 0 (Slot 1): ItemIid=0xCAFE0001, ReferenceDid=0
+                        arr.SetValue(CreateCustom(slotType, (mi, _) => mi.Name switch
+                        {
+                            "get_Bar" => 3u,
+                            "get_Slot" => 0u,
+                            "get_ItemIid" => 0xCAFE0001UL,
+                            "get_ReferenceDid" => 0u,
+                            "get_ShortcutType" => 2u,
+                            _ => DefaultFor(mi.ReturnType)
+                        }), 4);
+                        // Bar 3 (1-based Bar 4), Slot 1 (Slot 2): ItemIid=0xCAFE0002, ReferenceDid=0
+                        arr.SetValue(CreateCustom(slotType, (mi, _) => mi.Name switch
+                        {
+                            "get_Bar" => 3u,
+                            "get_Slot" => 1u,
+                            "get_ItemIid" => 0xCAFE0002UL,
+                            "get_ReferenceDid" => 0u,
+                            "get_ShortcutType" => 2u,
+                            _ => DefaultFor(mi.ReturnType)
+                        }), 5);
+                        // Bar 5 (1-based Bar 6), Slot 0 (Slot 1): unmapped static timer action 0x70066001
+                        arr.SetValue(CreateCustom(slotType, (mi, _) => mi.Name switch
+                        {
+                            "get_Bar" => 5u,
+                            "get_Slot" => 0u,
+                            "get_ItemIid" => 0UL,
+                            "get_ReferenceDid" => 0x70066001u,
+                            "get_ShortcutType" => 1u,
+                            _ => DefaultFor(mi.ReturnType)
+                        }), 6);
+                        // Bar 3 (1-based Bar 4), Slot 2 (Slot 3): ItemIid=0xCAFE0003 (transient null on tick 1 -> resolves on tick 2)
+                        arr.SetValue(CreateCustom(slotType, (mi, _) => mi.Name switch
+                        {
+                            "get_Bar" => 3u,
+                            "get_Slot" => 2u,
+                            "get_ItemIid" => 0xCAFE0003UL,
+                            "get_ReferenceDid" => 0u,
+                            "get_ShortcutType" => 2u,
+                            _ => DefaultFor(mi.ReturnType)
+                        }), 7);
+                        // Bar 3 (1-based Bar 4), Slot 3 (Slot 4): ItemIid=0xCAFE0099 (ghost/missing item, always null)
+                        arr.SetValue(CreateCustom(slotType, (mi, _) => mi.Name switch
+                        {
+                            "get_Bar" => 3u,
+                            "get_Slot" => 3u,
+                            "get_ItemIid" => 0xCAFE0099UL,
+                            "get_ReferenceDid" => 0u,
+                            "get_ShortcutType" => 2u,
+                            _ => DefaultFor(mi.ReturnType)
+                        }), 8);
+                    }
                     return arr;
                 }
                 case "GetSpellbooks":
@@ -1991,6 +2557,151 @@ internal static class Program
                             _ => DefaultFor(mi.ReturnType)
                         });
                     }
+                    // Active SLA Feat 0x70040150 carrying its own 0x10001DCA (0x1000BEE9) AND Spell_Selector (0x10002CB1 -> 0x70032B82)
+                    if (did == 0x70040150u)
+                    {
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetBytePropertyValue" => a is { Length: 1 } && (uint)a[0]! == 0x10001808u ? (byte?)1 : null,
+                            "GetUInt32PropertyValue" => a is { Length: 1 } ? (uint)a[0]! switch
+                            {
+                                0x10001DCAu => (uint?)0x1000BEE9u,
+                                0x10002CB1u => (uint?)0x70032B82u,
+                                _ => null
+                            } : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    // Multi-selector mock spells: 0x70032F68 --(0x10002CB1 Spell_Selector)--> 0x70032B82 --(0x100011CB Spell_Master)--> 0x70032B83
+                    if (did == 0x70032F68u)
+                    {
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetUInt32PropertyValue" => a is { Length: 1 } && (uint)a[0]! == 0x10002CB1u ? (uint?)0x70032B82u : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    if (did == 0x70032B82u)
+                    {
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetUInt32PropertyValue" => a is { Length: 1 } && (uint)a[0]! == 0x100011CBu ? (uint?)0x70032B83u : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    if (did == 0x70032B83u)
+                    {
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetUInt32PropertyValue" => a is { Length: 1 } ? (uint)a[0]! switch
+                            {
+                                0x10001DCAu => (uint?)0x1000BEE1u,
+                                0x10001DC6u => (uint?)0x10001DCEu,
+                                0x10001DC7u => (uint?)0x10001DCFu,
+                                _ => null
+                            } : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    // Multi-selector Spell_Choice_Array (0x10002CB2): 0x70005E2B -> [0x70005E2C] -> Spell_Master 0x70005E2D
+                    if (did == 0x70005E2Bu)
+                    {
+                        var arrPropType = _sdkAsm.GetType("VoK.Sdk.Properties.IArrayProperty")!;
+                        var u32PropType = _sdkAsm.GetType("VoK.Sdk.Properties.IUInt32Property")!;
+                        var choiceList = Activator.CreateInstance(listType)!;
+                        object choiceItem = CreateCustom(u32PropType, (mi, _) => mi.Name switch
+                        {
+                            "get_PropertyId" => 0x100011AFu,
+                            "get_UInt32Value" => (uint?)0x70005E2Cu,
+                            "get_Value" => (object)0x70005E2Cu,
+                            "get_RawUInt32" => 0x70005E2Cu,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                        listType.GetMethod("Add")!.Invoke(choiceList, new[] { choiceItem });
+                        object choiceArr = CreateCustom(arrPropType, (mi, _) => mi.Name switch
+                        {
+                            "get_PropertyId" => 0x10002CB2u,
+                            "get_Properties" => choiceList,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetArrayProperty" => a is { Length: 1 } && (uint)a[0]! == 0x10002CB2u ? choiceArr : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    if (did == 0x70005E2Eu)
+                    {
+                        // Spell_Array (0x100011AD) -> sub-spell 0x70005E2B -> Spell_Choice_Array (0x10002CB2)
+                        var arrPropType = _sdkAsm.GetType("VoK.Sdk.Properties.IArrayProperty")!;
+                        var u32PropType = _sdkAsm.GetType("VoK.Sdk.Properties.IUInt32Property")!;
+                        var subList = Activator.CreateInstance(listType)!;
+                        object subItem = CreateCustom(u32PropType, (mi, _) => mi.Name switch
+                        {
+                            "get_PropertyId" => 0x100011AFu,
+                            "get_UInt32Value" => (uint?)0x70005E2Bu,
+                            "get_Value" => (object)0x70005E2Bu,
+                            "get_RawUInt32" => 0x70005E2Bu,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                        listType.GetMethod("Add")!.Invoke(subList, new[] { subItem });
+                        object spellArr = CreateCustom(arrPropType, (mi, _) => mi.Name switch
+                        {
+                            "get_PropertyId" => 0x100011ADu,
+                            "get_Properties" => subList,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetArrayProperty" => a is { Length: 1 } && (uint)a[0]! == 0x100011ADu ? spellArr : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    if (did == 0x70005E2Cu)
+                    {
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetUInt32PropertyValue" => a is { Length: 1 } && (uint)a[0]! == 0x100011CBu ? (uint?)0x70005E2Du : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    if (did == 0x70005E2Du)
+                    {
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetUInt32PropertyValue" => a is { Length: 1 } ? (uint)a[0]! switch
+                            {
+                                0x10001DCAu => (uint?)0x1000AAA1u,
+                                0x10001DC6u => (uint?)0x1000AAA2u,
+                                0x10001DC7u => (uint?)0x1000AAA3u,
+                                _ => null
+                            } : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    // Item clicky usable action 0x70055002 -> Timer1 0x1000F201
+                    if (did == 0x70055002u)
+                    {
+                        return CreateCustom(propColType, (mi, a) => mi.Name switch
+                        {
+                            "get_Properties" => list,
+                            "GetUInt32PropertyValue" => a is { Length: 1 } && (uint)a[0]! == 0x10001DCAu ? (uint?)0x1000F201u : null,
+                            _ => DefaultFor(mi.ReturnType)
+                        });
+                    }
+                    if (did == 0x70055010u || did == 0x70066001u)
+                    {
+                        return null;
+                    }
+
                     // Build-data spell with 0x100011AD (Spell_Array) child 0x70040201 (AlchemistBlue)
                     if (did == 0x70040200u)
                     {
@@ -2155,6 +2866,13 @@ internal static class Program
             if (completed != barrier.Task)
                 state.Wave1RanConcurrently = false;
             return state.InTown;
+        }
+
+        private static Task RecordEntityUpdateAsync(MockDdoState state)
+        {
+            state.UpdateAsyncCallCount++;
+            state.LearnedTimerActiveAfterUpdate = true;
+            return Task.CompletedTask;
         }
 
         private static Task RecordHydration(object?[]? args, MockDdoState state)
