@@ -515,6 +515,107 @@ internal static class Program
         Assert(settings.RespikeAlertSeconds == 0, "negative alert duration bounded");
         settings.RespikeAlertSeconds = 999; settings.Validate();
         Assert(settings.RespikeAlertSeconds == 60, "maximum alert duration bounded");
+
+        // Anti-jitter DynamicTextFitter & BoxWidthRatchet (canonical digits, 2.5% quantization, immediate shrink, 5% grow deadband, ellipsis, bounded caches)
+        Assert(DynamicTextFitter.CanonicalizeDigits("PYRITE  12.0") == "PYRITE  88.8" &&
+               DynamicTextFitter.CanonicalizeDigits("PYRITE  01.9") == "PYRITE  88.8" &&
+               DynamicTextFitter.CanonicalizeDigits("") == "" &&
+               DynamicTextFitter.CanonicalizeDigits(null) == "",
+            "CanonicalizeDigits maps all 0-9 digits to 8 and handles empty/null");
+        const string noDigitHint = "CAST CERULEITE";
+        Assert(ReferenceEquals(DynamicTextFitter.CanonicalizeDigits(noDigitHint), noDigitHint),
+            "CanonicalizeDigits avoids allocating when no non-8 digits are present");
+
+        // Realistic proportional font measurement where '1' is much narrower than '8'
+        static (float Width, float Height) ProportionalFitMeasure(float px, string text)
+        {
+            float sFactor = px / 28f;
+            float w = 0f;
+            foreach (char c in text)
+            {
+                w += c switch
+                {
+                    '1' => 10.0f * sFactor,
+                    '4' or '7' => 14.5f * sFactor,
+                    '0' or '2' or '3' or '5' or '6' or '8' or '9' => 18.0f * sFactor,
+                    '.' => 5.5f * sFactor,
+                    ' ' => 7.0f * sFactor,
+                    '…' => 16.0f * sFactor,
+                    _ => 15.0f * sFactor
+                };
+            }
+            return (w, 29.0f * sFactor);
+        }
+
+        var fitter = new DynamicTextFitter();
+        // Zero-jitter across countdown ticks inside a constrained box where '11.1' would naturally fit wider than '88.8'
+        string[] countdownSamples = { "PYRITE  12.0", "PYRITE  11.1", "PYRITE  10.0", "PYRITE  99.9", "PYRITE  01.1", "PYRITE  08.8" };
+        float? firstCountdownScale = null;
+        float? firstCountdownPx = null;
+        foreach (string sample in countdownSamples)
+        {
+            FittedText fit = fitter.Fit("countdown-slot", sample, 28f, 165f, 40f, ProportionalFitMeasure);
+            Assert(!fit.Truncated && fit.MeasuredWidth <= 165.25f, $"countdown sample '{sample}' fits without truncation");
+            if (firstCountdownScale is null)
+            {
+                firstCountdownScale = fit.Scale;
+                firstCountdownPx = fit.FontPx;
+            }
+            else
+            {
+                Assert(MathF.Abs(fit.Scale - firstCountdownScale.Value) < 1e-5f &&
+                       MathF.Abs(fit.FontPx - firstCountdownPx!.Value) < 1e-5f,
+                    $"countdown sample '{sample}' has 0.000 px scale/font jitter ({firstCountdownScale.Value} == {fit.Scale})");
+            }
+        }
+
+        // Quantization (2.5% downward steps), immediate shrink, and 5% upward hysteresis deadband
+        var hystFitter = new DynamicTextFitter();
+        float sInit = hystFitter.ComputeScale("slotA", 100f, 20f, 90f, 40f);
+        Assert(MathF.Abs(sInit - 0.90f) < 1e-4f, "exact 90% ratio quantizes to 0.900");
+        float sShrink = hystFitter.ComputeScale("slotA", 100f, 20f, 80.9f, 40f);
+        Assert(MathF.Abs(sShrink - 0.80f) < 1e-4f, "shrink occurs immediately with downward 2.5% quantization (0.809 -> 0.800)");
+        float sHold = hystFitter.ComputeScale("slotA", 100f, 20f, 83.5f, 40f);
+        Assert(MathF.Abs(sHold - 0.80f) < 1e-4f, "5% upward deadband suppresses +2.5% shimmer (0.825 holds at 0.800)");
+        float sGrow = hystFitter.ComputeScale("slotA", 100f, 20f, 85.0f, 40f);
+        Assert(MathF.Abs(sGrow - 0.85f) < 1e-4f, "scale grows back once quantized exceeds cached + 5% deadband (0.850)");
+        float sMin = hystFitter.ComputeScale("slotA", 100f, 20f, 20f, 40f);
+        Assert(MathF.Abs(sMin - DynamicTextFitter.DefaultMinScale) < 1e-4f, "extreme shrink clamps to DefaultMinScale (0.58)");
+
+        // Truncation with ellipsis when text still exceeds availWidth at minScale
+        FittedText clipped = hystFitter.Fit("narrow-slot", "CAST CRIMSONITE NOW", 28f, 95f, 40f, ProportionalFitMeasure);
+        Assert(clipped.Truncated && clipped.DisplayText.EndsWith("…", StringComparison.Ordinal) &&
+               clipped.MeasuredWidth <= 95.25f && MathF.Abs(clipped.Scale - DynamicTextFitter.DefaultMinScale) < 1e-4f,
+            "narrow box at minScale truncates cleanly with ellipsis within availWidth");
+
+        // Adversarial bounds (0 / negative / NaN / tiny width) never throw or overflow
+        FittedText tinyFit = hystFitter.Fit("tiny-slot", "PYRITE", 28f, 2f, 40f, ProportionalFitMeasure);
+        Assert(tinyFit.Truncated && tinyFit.DisplayText == "" && tinyFit.MeasuredWidth <= 2f,
+            "sub-ellipsis availWidth returns safe empty string");
+        Assert(MathF.Abs(hystFitter.ComputeScale("nan-slot", float.NaN, 20f, float.NaN, 20f) - DynamicTextFitter.DefaultMinScale) < 1e-4f,
+            "NaN bounds clamp safely to minScale");
+
+        // Bounded cache eviction (<= 128 entries)
+        for (int i = 0; i < 200; i++)
+            hystFitter.ComputeScale("k-" + i, 100f, 20f, 90f, 40f);
+        Assert(hystFitter.CachedSlotCount <= DynamicTextFitter.MaxCacheEntries,
+            "DynamicTextFitter cache stays bounded at <= 128 entries");
+
+        // BoxWidthRatchet: immediate expand, 1.2s settle before shrink, immediate viewport clamp, bounded cache
+        var ratchet = new BoxWidthRatchet();
+        Assert(ratchet.Stabilize("pill", 140f, 1900f, 10.0) == 140f, "BoxWidthRatchet seeds initial width");
+        Assert(ratchet.Stabilize("pill", 240f, 1900f, 10.1) == 240f, "BoxWidthRatchet expands immediately");
+        Assert(ratchet.Stabilize("pill", 150f, 1900f, 10.2) == 240f, "BoxWidthRatchet starts settle window on narrower content");
+        Assert(ratchet.Stabilize("pill", 150f, 1900f, 11.39) == 240f, "BoxWidthRatchet holds width before 1.2s settle elapses");
+        Assert(ratchet.Stabilize("pill", 150f, 1900f, 11.40) == 150f, "BoxWidthRatchet shrinks cleanly after >= 1.2s settle");
+        Assert(ratchet.Stabilize("pill", 300f, 1900f, 12.0) == 300f &&
+               ratchet.Stabilize("pill", 260f, 200f, 12.1) == 200f,
+            "BoxWidthRatchet immediately clamps to tighter viewport maxWidth");
+        for (int i = 0; i < 100; i++)
+            ratchet.Stabilize("r-" + i, 120f, 1900f, 12.0);
+        Assert(ratchet.CachedSlotCount <= BoxWidthRatchet.MaxEntries,
+            "BoxWidthRatchet cache stays bounded at <= 64 entries");
+
         Console.WriteLine($"{_count} checks passed.");
         if (args.Length == 2 && args[0] == "--contracts") ContractSnapshot.Write(args[1]);
     }

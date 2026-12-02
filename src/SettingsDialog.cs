@@ -30,10 +30,10 @@ internal sealed class SettingsDialog : Form
     private readonly CheckBox _sound = new() { Text = "Sound when spike ends", AutoSize = true };
     private readonly CheckBox _suppressTown = new() { Name = "SuppressAlertsInTown", Text = "Suppress alerts in town / shrines", AutoSize = true };
     private readonly CheckBox _depletionBar = new() { Name = "ShowDepletionBar", Text = "Show depletion bar on HUD", AutoSize = true };
-    private readonly Label _helpLabel = new() { Dock = DockStyle.Fill, Padding = new Padding(2, 4, 2, 0),
+    private readonly Label _helpLabel = new() { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(2, 4, 2, 0),
         Text = "Automatic detection looks for Reaction Spike names (▲ Pyrite → Ceruleite, ◆ Orchidium → Gildleaf, ✚ Verdanite → Crimsonite). Trigger a spike, click Refresh, select its temporary effect and assign a reaction if needed." };
     private readonly Label _alertHint = new() { Text = "2× text + flashing black background (0 = off)", AutoSize = true, Padding = new Padding(8, 6, 0, 0) };
-    private readonly Label _status = new() { Dock = DockStyle.Fill, AutoEllipsis = true, Padding = new Padding(4) };
+    private readonly Label _status = new() { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(4) };
     private readonly Button _refreshBtn = new() { Text = "Refresh", AutoSize = true };
     private readonly Button _assignBtn = new() { Text = "Track selected", AutoSize = true };
     private readonly Button _removeBtn = new() { Text = "Clear override", AutoSize = true };
@@ -55,13 +55,13 @@ internal sealed class SettingsDialog : Form
         _layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        _layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+        _layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        _layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        _layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        _controlsRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(6, 4, 6, 4) };
+        _controlsRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, Padding = new Padding(6, 4, 6, 4) };
         _warning.Value = (decimal)_settings.WarningSeconds;
         _size.Text = _settings.FontSizePixels.ToString(CultureInfo.InvariantCulture);
         _sound.Checked = _settings.SoundOnExpiry;
@@ -71,7 +71,7 @@ internal sealed class SettingsDialog : Form
         _layout.Controls.Add(_controlsRow, 0, 0);
 
         _alertSeconds.Value = _settings.RespikeAlertSeconds;
-        _alertRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(6, 4, 6, 4) };
+        _alertRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, Padding = new Padding(6, 4, 6, 4) };
         _alertRow.Controls.AddRange(new Control[] {
             new Label { Text = "Re-spike alert (sec)", AutoSize = true, Padding = new Padding(0, 6, 0, 0) }, _alertSeconds, _alertHint });
         _layout.Controls.Add(_alertRow, 0, 1);
@@ -82,7 +82,7 @@ internal sealed class SettingsDialog : Form
         _theme.SelectedIndex = (int)_settings.Theme;
         _theme.SelectedIndexChanged += (_, _) => ApplyTheme((UiTheme)Math.Max(0, _theme.SelectedIndex));
 
-        _gameplayRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(6, 4, 6, 4) };
+        _gameplayRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, Padding = new Padding(6, 4, 6, 4) };
         _gameplayRow.Controls.AddRange(new Control[] {
             _suppressTown, _depletionBar,
             new Label { Text = "Theme", AutoSize = true, Padding = new Padding(10, 5, 0, 0) }, _theme });
@@ -99,7 +99,7 @@ internal sealed class SettingsDialog : Form
 
         foreach (var r in Enum.GetValues<Reaction>()) _reaction.Items.Add(r);
         _reaction.SelectedItem = Reaction.Pyrite;
-        _actionsRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 5, 0, 0) };
+        _actionsRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, Padding = new Padding(0, 5, 0, 0) };
         _refreshBtn.Click += (_, _) => Populate();
         _assignBtn.Click += (_, _) => SetMapping(true);
         _removeBtn.Click += (_, _) => SetMapping(false);
@@ -108,7 +108,7 @@ internal sealed class SettingsDialog : Form
         _layout.Controls.Add(_actionsRow, 0, 5);
         _layout.Controls.Add(_status, 0, 6);
 
-        _footerRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.RightToLeft };
+        _footerRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.RightToLeft };
         _saveBtn.Click += (_, _) =>
         {
             try
@@ -128,8 +128,40 @@ internal sealed class SettingsDialog : Form
         };
         _footerRow.Controls.AddRange(new Control[] { _saveBtn, _cancelBtn }); _layout.Controls.Add(_footerRow, 0, 7);
         CancelButton = _cancelBtn; AcceptButton = _saveBtn; Controls.Add(_layout);
+        ApplyDynamicControlSizing();
+        SizeChanged += (_, _) => UpdateWrappedLabelBounds();
         ApplyTheme(_settings.Theme);
         Populate();
+        UpdateWrappedLabelBounds();
+    }
+
+    private void ApplyDynamicControlSizing()
+    {
+        int dropPad = SystemInformation.VerticalScrollBarWidth + 24;
+        int maxThemeW = Enum.GetValues<UiTheme>()
+            .Select(t => TextRenderer.MeasureText(UiThemePalettes.DisplayName(t), Font).Width)
+            .DefaultIfEmpty(120)
+            .Max();
+        _theme.Width = Math.Max(195, maxThemeW + dropPad);
+
+        int maxReactW = Enum.GetValues<Reaction>()
+            .Select(r => TextRenderer.MeasureText(r.ToString(), Font).Width)
+            .DefaultIfEmpty(80)
+            .Max();
+        _reaction.Width = Math.Max(110, maxReactW + dropPad);
+
+        int spinnerPad = SystemInformation.VerticalScrollBarWidth + 20;
+        _warning.Width = Math.Max(65, TextRenderer.MeasureText("88.8", Font).Width + spinnerPad);
+        _alertSeconds.Width = Math.Max(65, TextRenderer.MeasureText("88", Font).Width + spinnerPad);
+        _size.Width = Math.Max(55, TextRenderer.MeasureText("888", Font).Width + 18);
+    }
+
+    private void UpdateWrappedLabelBounds()
+    {
+        int availW = Math.Max(220, ClientSize.Width - _layout.Padding.Horizontal - 12);
+        var maxSz = new Size(availW, 0);
+        if (_helpLabel.MaximumSize != maxSz) _helpLabel.MaximumSize = maxSz;
+        if (_status.MaximumSize != maxSz) _status.MaximumSize = maxSz;
     }
 
     private void ApplyTheme(UiTheme theme)

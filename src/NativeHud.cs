@@ -71,6 +71,8 @@ internal sealed class HudSurface : IDisposable
     }
     internal void Resize(int width, int height)
     {
+        width = Math.Max(1, width);
+        height = Math.Max(1, height);
         if (Size.Width == width && Size.Height == height) return;
         ClearBitmap();
         var header = new NativeHud.BitmapHeader { Size = 40, Width = width, Height = -height, Planes = 1, Bits = 32 };

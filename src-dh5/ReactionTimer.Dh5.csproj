@@ -27,6 +27,7 @@
     <Compile Include="../src/ReactionMatcher.cs" Link="Shared/ReactionMatcher.cs" />
     <Compile Include="../src/Settings.cs" Link="Shared/Settings.cs" />
     <Compile Include="../src/HudPresentation.cs" Link="Shared/HudPresentation.cs" />
+    <Compile Include="../src/DynamicTextFit.cs" Link="Shared/DynamicTextFit.cs" />
     <Compile Include="../src/UiTheme.cs" Link="Shared/UiTheme.cs" />
   </ItemGroup>
 

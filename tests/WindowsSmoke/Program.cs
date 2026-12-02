@@ -70,6 +70,11 @@ internal static class Program
             themeCombo.SelectedIndex = 2; Application.DoEvents();
             themeCombo.SelectedIndex = 1; Application.DoEvents();
             CheckButtons(dialog);
+            // Verify SettingsDialog help label is unclipped vertically inside its container bounds
+            var helpLabel = dialog.Controls.Cast<Control>().SelectMany(Descendants).OfType<Label>()
+                .Single(l => l.Text.Contains("Automatic detection", StringComparison.Ordinal));
+            if (helpLabel.Height < helpLabel.GetPreferredSize(new Size(helpLabel.Width, 0)).Height)
+                throw new Exception($"SettingsDialog help label is vertically clipped: height={helpLabel.Height}");
             input.Value = 17;
             townCheck.Checked = false;
             Button FindSave(Control parent) => parent.Controls.Cast<Control>()
@@ -140,7 +145,20 @@ internal static class Program
                         $"Active HUD twitched at {rem:0.0}s: size {firstActiveSize.Value} -> {hud.ClientSize}, location {firstActiveLocation!.Value} -> {hud.Location}");
                 }
             }
-            Console.WriteLine("PASS respike settings save/layout, depletion bar render, zero-jitter 11-tick countdown (0 px size/pos delta), and native HUD size/black-background/transparency transitions");
+            // Verify narrow-screen dynamic scaling on HudWindow never overflows screen bounds even with huge font + primerHint
+            hudType.GetField("_screen", fields)!.SetValue(hud, new Rectangle(0, 0, 260, 180));
+            hudType.GetField("_lastRenderKey", fields)!.SetValue(hud, "");
+            var bigSettings = Activator.CreateInstance(assembly.GetType("VoK.ReactionTimer.Settings")!)!;
+            bigSettings.GetType().GetProperty("FontSizePixels")!.SetValue(bigSettings, 120);
+            hudType.GetField("_settings", fields)!.SetValue(hud, bigSettings);
+            var expiredWithStance = Activator.CreateInstance(timerViewType,
+                Enum.Parse(timerModeType, "Expired"), pyriteReaction, 0d, 12d, false, 9L, "")!;
+            timerViewType.GetProperty("BaseStance")!.SetValue(expiredWithStance, Enum.Parse(reactionType, "Verdanite"));
+            Render(expiredWithStance, false, false);
+            if (hud.ClientSize.Width > 260 - 16 || hud.ClientSize.Height > 180 - 16)
+                throw new Exception($"DH4 HudWindow overflowed narrow screen 260x180: client={hud.ClientSize}");
+
+            Console.WriteLine("PASS respike settings save/layout, depletion bar render, zero-jitter 11-tick countdown (0 px size/pos delta), narrow-screen dynamic fit, and native HUD size/black-background/transparency transitions");
         }
         finally { Directory.Delete(folder, true); }
     }

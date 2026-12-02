@@ -61,6 +61,8 @@ internal sealed class ControlForm : Form
     private readonly Label _hint = new() { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(3, 0, 3, 2),
         Text = "Close this panel while playing; timer stays on." };
     private readonly System.Windows.Forms.Timer _refresh = new() { Interval = 500 };
+    private readonly DynamicTextFitter _textFitter = new();
+    private Font? _fittedLegendFont;
     private UiTheme? _appliedTheme;
 
     public ControlForm(ReactionTimerPlugin plugin)
@@ -127,13 +129,74 @@ internal sealed class ControlForm : Form
         Controls.Add(_layout);
 
         ApplyTheme(UiTheme.EberronGold);
+        SizeChanged += (_, _) => UpdateTextBounds();
         _refresh.Tick += (_, _) => RefreshStatus();
         VisibleChanged += (_, _) =>
         {
             _refresh.Enabled = Visible;
-            if (Visible) { FitToolbarWidth(); RefreshStatus(); }
+            if (Visible) { FitToolbarWidth(); RefreshStatus(); UpdateTextBounds(); }
         };
         RefreshStatus();
+        UpdateTextBounds();
+    }
+
+    private void UpdateTextBounds()
+    {
+        int availW = Math.Max(140, ClientSize.Width - _layout.Padding.Horizontal - 12);
+        var maxLabelSize = new Size(availW, 0);
+        if (_status.MaximumSize != maxLabelSize) _status.MaximumSize = maxLabelSize;
+        if (_hint.MaximumSize != maxLabelSize) _hint.MaximumSize = maxLabelSize;
+        if (_legend.MaximumSize != maxLabelSize) _legend.MaximumSize = maxLabelSize;
+
+        // Dynamically scale the single-line legend with anti-jitter hysteresis if narrow/high-DPI.
+        float basePt = Font.SizeInPoints;
+        FittedText fittedLegend = _textFitter.Fit(
+            "dh4-ctrl:legend", _legend.Text, basePt, availW, MathF.Max(20f, Font.Height * 2.2f),
+            (pt, s) =>
+            {
+                using var f = new Font(Font.FontFamily, pt, Font.Style, GraphicsUnit.Point);
+                Size sz = TextRenderer.MeasureText(s, f);
+                return (sz.Width, sz.Height);
+            });
+        if (MathF.Abs(fittedLegend.FontPx - basePt) >= 0.25f)
+        {
+            if (_fittedLegendFont is null || MathF.Abs(_fittedLegendFont.SizeInPoints - fittedLegend.FontPx) >= 0.2f)
+            {
+                var old = _fittedLegendFont;
+                _fittedLegendFont = new Font(Font.FontFamily, fittedLegend.FontPx, Font.Style, GraphicsUnit.Point);
+                _legend.Font = _fittedLegendFont;
+                old?.Dispose();
+            }
+        }
+        else if (_fittedLegendFont is not null)
+        {
+            _legend.Font = Font;
+            _fittedLegendFont.Dispose();
+            _fittedLegendFont = null;
+        }
+
+        // Ensure button row height accommodates preferred heights at any DPI.
+        int maxBtnW = 0;
+        int maxBtnH = 0;
+        foreach (string label in new[] { "Preview", "Move (20s)", "Hide timer", "Show timer", "Settings / effects" })
+        {
+            Size sz = TextRenderer.MeasureText(label, Font);
+            if (sz.Width > maxBtnW) maxBtnW = sz.Width;
+            if (sz.Height > maxBtnH) maxBtnH = sz.Height;
+        }
+        int minButtonW = maxBtnW + 24;
+        int minButtonH = Math.Max(26, maxBtnH + 10);
+        foreach (var button in new[] { _preview, _move, _toggle, _settings })
+        {
+            var minSz = new Size(minButtonW, minButtonH);
+            if (button.MinimumSize != minSz) button.MinimumSize = minSz;
+        }
+        int requiredMinW = Math.Max(MinimumSize.Width, minButtonW * 2 + 32);
+        if (requiredMinW > MinimumSize.Width)
+        {
+            MinimumSize = new Size(requiredMinW, MinimumSize.Height);
+            if (Width < requiredMinW) Width = requiredMinW;
+        }
     }
 
     private void ApplyTheme(UiTheme theme)
@@ -211,7 +274,7 @@ internal sealed class ControlForm : Form
     }
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _refresh.Stop(); _refresh.Dispose(); }
+        if (disposing) { _refresh.Stop(); _refresh.Dispose(); _fittedLegendFont?.Dispose(); }
         base.Dispose(disposing);
     }
 }

@@ -12,9 +12,24 @@ internal sealed class Dh5ReactionTimerUi
     private const string ControlWindowTitle = "Alch Reaction Timer###" + Dh5Plugin.PluginGuid;
     private static readonly Vector2 DefaultControlWindowSize = new(590f, 520f);
     private static readonly string[] DigitStrings = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
-    private static readonly Dictionary<(uint FontId, float Density, int FontPx), TabularMetrics> s_tabularCache = new();
+    private static readonly Dictionary<(uint FontId, float Density, int QuarterPx), TabularMetrics> s_tabularCache = new();
 
     private static readonly (ImGuiKey Key, string Name)[] CapturableHotkeyKeys = BuildCapturableHotkeyKeys();
+
+    internal readonly record struct RadialInnerFit(
+        float InnerHoleRadius,
+        float NumPx,
+        float NumWidth,
+        float NumHeight,
+        string DisplayCenterText,
+        float TagPx,
+        float TagWidth,
+        float TagHeight,
+        string DisplayTag,
+        float GlyphRadius,
+        float GlyphCenterOffsetY,
+        float NumOffsetY,
+        float TagOffsetY);
 
     internal sealed class TabularMetrics
     {
@@ -70,6 +85,8 @@ internal sealed class Dh5ReactionTimerUi
     private readonly Dh5TimerEngine _engine;
     private readonly HudAlertState _liveAlert = new();
     private HudAlertState _previewAlert = new();
+    private readonly DynamicTextFitter _textFitter = new();
+    private readonly BoxWidthRatchet _boxWidthRatchet = new();
 
     private double _previewStart = double.NegativeInfinity;
     private double _previewDuration = 15;
@@ -108,6 +125,8 @@ internal sealed class Dh5ReactionTimerUi
         _editUntil = double.NegativeInfinity;
         _previewStart = double.NegativeInfinity;
         ClearTransientEdit();
+        _textFitter.Clear();
+        _boxWidthRatchet.Clear();
         _resetWindowPending = true;
         _statusMessage = "HUD position, size, and opacity reset.";
     }
@@ -183,6 +202,8 @@ internal sealed class Dh5ReactionTimerUi
         {
             _observedCharacterKey = activeKey;
             ClearTransientEdit();
+            _textFitter.Clear();
+            _boxWidthRatchet.Clear();
             _selectedEffectDid = 0;
             if (_capturingHotkey)
             {
@@ -280,8 +301,16 @@ internal sealed class Dh5ReactionTimerUi
             : 0f;
 
         Vector2 hudSize = s.HudMode == HudDisplayMode.RadialDonut
-            ? MeasureRadialDonut(fontPx, primerHint, showSp, editing)
-            : MeasureCompactPill(fontPx, text, view, demo, s, townPaused, primerHint, showSp, editing);
+            ? MeasureRadialDonutForViewport(fontPx, primerHint, showSp, editing, vpSize)
+            : MeasureCompactPill(fontPx, text, view, demo, s, townPaused, primerHint, showSp, editing, vpSize);
+
+        float maxBoxW = MathF.Max(104f, vpSize.X - 16f);
+        string widthSlot = s.HudMode == HudDisplayMode.RadialDonut
+            ? $"donut:{fontPx}:{(editing ? 1 : 0)}"
+            : $"pill:{fontPx}:{(editing ? 1 : 0)}";
+        hudSize = new Vector2(
+            _boxWidthRatchet.Stabilize(widthSlot, hudSize.X, maxBoxW, now),
+            MathF.Min(hudSize.Y, MathF.Max(48f, vpSize.Y - 16f)));
 
         float posX = vpPos.X + (float)Math.Clamp(effHudX, 0, 1) * Math.Max(0, vpSize.X - hudSize.X);
         float posY = vpPos.Y + (float)Math.Clamp(effHudY, 0, 1) * Math.Max(0, vpSize.Y - hudSize.Y);
@@ -307,11 +336,12 @@ internal sealed class Dh5ReactionTimerUi
         }
     }
 
+    // ImGui 1.92: PushFont(font, px) multiplies by FontScaleMain * FontScaleDpi, whereas
+    // dl.AddText(font, px, ...) renders at raw px. CalcTextSizeA(px, ...) matches dl.AddText 1.000:1 at every DPI.
     private static Vector2 CalcTextSizeAt(ImFontPtr font, float pixelSize, string text)
     {
-        ImGui.PushFont(font, pixelSize);
-        try { return ImGui.CalcTextSize(text); }
-        finally { ImGui.PopFont(); }
+        if (string.IsNullOrEmpty(text)) return Vector2.Zero;
+        return font.CalcTextSizeA(pixelSize, float.MaxValue, 0f, text);
     }
 
     internal static bool IsTabularCountdown(TimerView view, bool townPaused) =>
@@ -357,24 +387,18 @@ internal sealed class Dh5ReactionTimerUi
         return new TabularMetrics(maxDigitW, digitWidths, dotSz.X, tildeSz.X, MathF.Ceiling(maxLineH));
     }
 
-    private static TabularMetrics GetTabularMetrics(ImFontPtr font, int fontPx)
+    private static TabularMetrics GetTabularMetrics(ImFontPtr font, float fontPx)
     {
-        var key = (font.FontId, font.CurrentRasterizerDensity, fontPx);
+        int qpx = Math.Max(4, (int)MathF.Round(fontPx * 4f));
+        float px = qpx * 0.25f;
+        var key = (font.FontId, font.CurrentRasterizerDensity, qpx);
         if (s_tabularCache.TryGetValue(key, out var cached))
             return cached;
 
-        ImGui.PushFont(font, fontPx);
-        try
-        {
-            var created = MeasureTabularMetrics(static t => ImGui.CalcTextSize(t));
-            if (s_tabularCache.Count >= 64) s_tabularCache.Clear();
-            s_tabularCache[key] = created;
-            return created;
-        }
-        finally
-        {
-            ImGui.PopFont();
-        }
+        var created = MeasureTabularMetrics(t => CalcTextSizeAt(font, px, t));
+        if (s_tabularCache.Count >= 64) s_tabularCache.Clear();
+        s_tabularCache[key] = created;
+        return created;
     }
 
     internal static float ComputeCountdownDotOffsetX(double remaining, bool estimated, TabularMetrics metrics)
@@ -451,7 +475,15 @@ internal sealed class Dh5ReactionTimerUi
     internal static Vector2 MeasureCompactPillLayout(
         int fontPx, string text, TimerView view, bool demo, Settings s, bool townPaused,
         string? primerHint, bool showSp, bool editing, TabularMetrics metrics,
-        Func<string, Vector2> measureText, Func<float, string, Vector2> measureHintText)
+        Func<string, Vector2> measureText, Func<float, string, Vector2> measureHintText) =>
+        MeasureCompactPillLayoutBounded(
+            fontPx, text, view, demo, s, townPaused, primerHint, showSp, editing, metrics,
+            measureText, measureHintText, new Vector2(float.MaxValue, float.MaxValue));
+
+    internal static Vector2 MeasureCompactPillLayoutBounded(
+        int fontPx, string text, TimerView view, bool demo, Settings s, bool townPaused,
+        string? primerHint, bool showSp, bool editing, TabularMetrics metrics,
+        Func<string, Vector2> measureText, Func<float, string, Vector2> measureHintText, Vector2 vpSize)
     {
         bool isTabular = IsTabularCountdown(view, townPaused);
         float textW;
@@ -463,7 +495,7 @@ internal sealed class Dh5ReactionTimerUi
         }
         else
         {
-            textW = measureText(text).X;
+            textW = measureText(DynamicTextFitter.CanonicalizeDigits(text)).X;
         }
         float textH = metrics.LineH;
 
@@ -480,27 +512,32 @@ internal sealed class Dh5ReactionTimerUi
         if (primerHint is not null)
         {
             float hintPx = Math.Max(12f, fontPx * 0.44f);
-            var hs = measureHintText(hintPx, primerHint);
+            var hs = measureHintText(hintPx, DynamicTextFitter.CanonicalizeDigits(primerHint));
             hintW = hs.X;
-            hintH = hs.Y + 4f;
+            hintH = MathF.Ceiling(hs.Y) + 4f;
         }
 
+        float maxW = float.IsFinite(vpSize.X) && vpSize.X > 64f ? vpSize.X - 16f : float.MaxValue;
+        float maxH = float.IsFinite(vpSize.Y) && vpSize.Y > 64f ? vpSize.Y - 16f : float.MaxValue;
         float w = Math.Max(editing ? 290f : 120f, Math.Max(glyphW + textW, hintW) + padX * 2f);
         float h = padY * 2f + textH + (showBar ? 11f : 0f) + (showSp ? 8f : 0f) + hintH + (editing ? 22f : 0f);
-        return new Vector2(MathF.Ceiling(w), MathF.Ceiling(h));
+        return new Vector2(MathF.Min(MathF.Ceiling(w), maxW), MathF.Min(MathF.Ceiling(h), maxH));
     }
 
-    private static Vector2 MeasureCompactPill(int fontPx, string text, TimerView view, bool demo, Settings s, bool townPaused, string? primerHint, bool showSp, bool editing)
+    private static Vector2 MeasureCompactPill(
+        int fontPx, string text, TimerView view, bool demo, Settings s, bool townPaused,
+        string? primerHint, bool showSp, bool editing, Vector2 vpSize)
     {
         var font = ImGui.GetFont();
         var metrics = GetTabularMetrics(font, fontPx);
-        return MeasureCompactPillLayout(
+        return MeasureCompactPillLayoutBounded(
             fontPx, text, view, demo, s, townPaused, primerHint, showSp, editing, metrics,
             t => CalcTextSizeAt(font, fontPx, t),
-            (px, t) => CalcTextSizeAt(font, px, t));
+            (px, t) => CalcTextSizeAt(font, px, t),
+            vpSize);
     }
 
-    private static void DrawCompactPill(
+    private void DrawCompactPill(
         ImDrawListPtr dl, Vector2 pMin, Vector2 size, int fontPx, string text, TimerView view, bool demo, Settings s,
         UiThemePalette palette, HudAlertFrame alert, Vector4 accent, float alpha, float pulse, bool townPaused,
         string? primerHint, bool showSp, float spFraction, bool editing)
@@ -525,83 +562,142 @@ internal sealed class Dh5ReactionTimerUi
         dl.AddRectFilled(pMin, pMax, U32(bgCol), rounding, ImDrawFlags.RoundCornersAll);
         dl.AddRect(pMin, pMax, U32(borderCol), rounding, borderThick, ImDrawFlags.RoundCornersAll);
 
-        float padX = Math.Max(12f, fontPx * 0.42f);
-        float padY = Math.Max(8f, fontPx * 0.28f);
-        var font = ImGui.GetFont();
-        var metrics = GetTabularMetrics(font, fontPx);
-        float textH = metrics.LineH;
-
-        float cursorX = pMin.X + padX;
-        float cursorY = pMin.Y + padY;
-
-        if (!townPaused && view.Reaction != Reaction.Any)
+        dl.PushClipRect(pMin + new Vector2(2f, 2f), pMax - new Vector2(2f, 2f), true);
+        try
         {
-            float glyphR = Math.Max(5f, fontPx * 0.26f);
-            DrawVectorCvdGlyph(dl, view.Reaction, new Vector2(cursorX + glyphR, cursorY + textH * 0.5f), glyphR, U32(accent));
-            cursorX += glyphR * 2f + Math.Max(6f, fontPx * 0.22f);
-        }
+            float padX = Math.Max(12f, fontPx * 0.42f);
+            float padY = Math.Max(8f, fontPx * 0.28f);
+            var font = ImGui.GetFont();
+            var metrics = GetTabularMetrics(font, fontPx);
+            float textH = metrics.LineH;
 
-        uint shadowU32 = U32(new Vector4(0, 0, 0, 0.85f));
-        uint accentU32 = U32(accent);
-        if (IsTabularCountdown(view, townPaused))
-        {
-            string prefix = CountdownPrefix(view, demo);
-            dl.AddText(font, fontPx, new Vector2(cursorX + 1.5f, cursorY + 1.5f), shadowU32, prefix);
-            dl.AddText(font, fontPx, new Vector2(cursorX, cursorY), accentU32, prefix);
-            float prefixW = metrics.GetPrefixWidth(prefix, t => CalcTextSizeAt(font, fontPx, t));
-            DrawTabularCountdown(dl, font, fontPx, new Vector2(cursorX + prefixW, cursorY), accentU32, shadowU32, view.Remaining!.Value, view.Estimated, metrics);
-        }
-        else
-        {
-            dl.AddText(font, fontPx, new Vector2(cursorX + 1.5f, cursorY + 1.5f), shadowU32, text);
-            dl.AddText(font, fontPx, new Vector2(cursorX, cursorY), accentU32, text);
-        }
+            float cursorX = pMin.X + padX;
+            float cursorY = pMin.Y + padY;
+            float innerW = Math.Max(20f, size.X - padX * 2f);
+            float glyphAdvance = 0f;
 
-        float rowY = cursorY + textH + 5f;
-        float innerW = Math.Max(20f, size.X - padX * 2f);
-
-        bool showBar = s.ShowDepletionBar && !townPaused &&
-            view.Mode is TimerMode.Active or TimerMode.Paused && view.Remaining.HasValue && view.Duration > 0;
-        if (showBar)
-        {
-            const float barH = 6f;
-            Vector2 bMin = new(pMin.X + padX, rowY);
-            Vector2 bMax = new(bMin.X + innerW, rowY + barH);
-            dl.AddRectFilled(bMin, bMax, U32(surf), 3f, ImDrawFlags.RoundCornersAll);
-            float frac = (float)HudPresentation.DepletionFraction(view);
-            if (frac > 0.005f)
-                dl.AddRectFilled(bMin, new Vector2(bMin.X + innerW * frac, bMax.Y), U32(accent), 3f, ImDrawFlags.RoundCornersAll);
-            float warnFrac = (float)HudPresentation.WarningFraction(view, s.WarningSeconds);
-            if (warnFrac > 0f && warnFrac < 1f)
+            if (!townPaused && view.Reaction != Reaction.Any)
             {
-                float nx = bMin.X + innerW * warnFrac;
-                dl.AddLine(new Vector2(nx, bMin.Y - 1f), new Vector2(nx, bMax.Y + 1f), U32(primary), 1.5f);
+                float glyphR = Math.Max(5f, fontPx * 0.26f);
+                DrawVectorCvdGlyph(dl, view.Reaction, new Vector2(cursorX + glyphR, cursorY + textH * 0.5f), glyphR, U32(accent));
+                glyphAdvance = glyphR * 2f + Math.Max(6f, fontPx * 0.22f);
+                cursorX += glyphAdvance;
             }
-            dl.AddRect(bMin, bMax, U32(outline), 3f, 1f, ImDrawFlags.RoundCornersAll);
-            rowY += barH + 5f;
-        }
 
-        if (showSp)
+            float mainAvailW = MathF.Max(16f, innerW - glyphAdvance);
+            float mainAvailH = MathF.Max(14f, size.Y - padY * 2f);
+            uint shadowU32 = U32(new Vector4(0, 0, 0, 0.85f));
+            uint accentU32 = U32(accent);
+
+            if (IsTabularCountdown(view, townPaused))
+            {
+                string prefix = CountdownPrefix(view, demo);
+                float basePrefixW = metrics.GetPrefixWidth(prefix, t => CalcTextSizeAt(font, fontPx, t));
+                float canonicalMainW = basePrefixW + metrics.MeasureCountdownWidth(view.Remaining!.Value, view.Estimated);
+                float mainScale = _textFitter.ComputeScale("pill:main", canonicalMainW, textH, mainAvailW, mainAvailH);
+                float drawPx = MathF.Max(8f, fontPx * mainScale);
+                TabularMetrics drawMetrics = mainScale >= 0.999f ? metrics : GetTabularMetrics(font, drawPx);
+                float yOffset = MathF.Max(0f, (textH - drawMetrics.LineH) * 0.5f);
+                float drawY = cursorY + yOffset;
+                dl.AddText(font, drawPx, new Vector2(cursorX + 1.5f, drawY + 1.5f), shadowU32, prefix);
+                dl.AddText(font, drawPx, new Vector2(cursorX, drawY), accentU32, prefix);
+                float prefixW = drawMetrics.GetPrefixWidth(prefix, t => CalcTextSizeAt(font, drawPx, t));
+                DrawTabularCountdown(dl, font, drawPx, new Vector2(cursorX + prefixW, drawY), accentU32, shadowU32, view.Remaining!.Value, view.Estimated, drawMetrics);
+            }
+            else
+            {
+                FittedText fitted = _textFitter.Fit(
+                    "pill:main", text, fontPx, mainAvailW, mainAvailH,
+                    (px, str) => { var sz = CalcTextSizeAt(font, px, str); return (sz.X, sz.Y); });
+                float yOffset = MathF.Max(0f, (textH - fitted.MeasuredHeight) * 0.5f);
+                float drawY = cursorY + yOffset;
+                dl.AddText(font, fitted.FontPx, new Vector2(cursorX + 1.5f, drawY + 1.5f), shadowU32, fitted.DisplayText);
+                dl.AddText(font, fitted.FontPx, new Vector2(cursorX, drawY), accentU32, fitted.DisplayText);
+            }
+
+            float rowY = cursorY + textH + 5f;
+
+            bool showBar = s.ShowDepletionBar && !townPaused &&
+                view.Mode is TimerMode.Active or TimerMode.Paused && view.Remaining.HasValue && view.Duration > 0;
+            if (showBar)
+            {
+                const float barH = 6f;
+                Vector2 bMin = new(pMin.X + padX, rowY);
+                Vector2 bMax = new(bMin.X + innerW, rowY + barH);
+                dl.AddRectFilled(bMin, bMax, U32(surf), 3f, ImDrawFlags.RoundCornersAll);
+                float frac = (float)HudPresentation.DepletionFraction(view);
+                if (frac > 0.005f)
+                    dl.AddRectFilled(bMin, new Vector2(bMin.X + innerW * frac, bMax.Y), U32(accent), 3f, ImDrawFlags.RoundCornersAll);
+                float warnFrac = (float)HudPresentation.WarningFraction(view, s.WarningSeconds);
+                if (warnFrac > 0f && warnFrac < 1f)
+                {
+                    float nx = bMin.X + innerW * warnFrac;
+                    dl.AddLine(new Vector2(nx, bMin.Y - 1f), new Vector2(nx, bMax.Y + 1f), U32(primary), 1.5f);
+                }
+                dl.AddRect(bMin, bMax, U32(outline), 3f, 1f, ImDrawFlags.RoundCornersAll);
+                rowY += barH + 5f;
+            }
+
+            if (showSp)
+            {
+                DrawSpMicroBar(dl, new Vector2(pMin.X + padX, rowY), innerW, spFraction, surf);
+                rowY += 8f;
+            }
+
+            if (primerHint is not null)
+            {
+                float baseHintPx = Math.Max(12f, fontPx * 0.44f);
+                float hintAvailH = MathF.Max(12f, (pMax.Y - (editing ? 20f : 4f)) - rowY);
+                FittedText fittedHint = _textFitter.Fit(
+                    "pill:hint", primerHint, baseHintPx, innerW, hintAvailH,
+                    (px, str) => { var sz = CalcTextSizeAt(font, px, str); return (sz.X, sz.Y); });
+                dl.AddText(font, fittedHint.FontPx, new Vector2(pMin.X + padX, rowY), U32(primary), fittedHint.DisplayText);
+            }
+
+            if (editing) DrawEditFooter(dl, pMin, size, primary);
+        }
+        finally
         {
-            DrawSpMicroBar(dl, new Vector2(pMin.X + padX, rowY), innerW, spFraction, surf);
-            rowY += 8f;
+            dl.PopClipRect();
         }
-
-        if (primerHint is not null)
-        {
-            float hintPx = Math.Max(12f, fontPx * 0.44f);
-            dl.AddText(font, hintPx, new Vector2(pMin.X + padX, rowY), U32(primary), primerHint);
-        }
-
-        if (editing) DrawEditFooter(dl, pMin, size, primary);
     }
 
-    internal static Vector2 MeasureRadialDonut(int fontPx, string? primerHint, bool showSp, bool editing)
+    internal static Vector2 MeasureRadialDonutLayout(
+        int fontPx, string? primerHint, bool showSp, bool editing, Vector2 vpSize,
+        Func<float, string, Vector2> measureHintText)
     {
-        float diameter = Math.Clamp(fontPx * 3.1f, 84f, 240f);
-        float w = Math.Max(editing ? 290f : 104f, diameter + 24f);
-        float extraH = (showSp ? 10f : 0f) + (primerHint is not null ? Math.Max(16f, fontPx * 0.5f) : 0f) + (editing ? 24f : 0f);
-        return new Vector2(MathF.Ceiling(w), MathF.Ceiling(diameter + 20f + extraH));
+        float maxW = float.IsFinite(vpSize.X) && vpSize.X > 64f ? vpSize.X - 16f : float.MaxValue;
+        float maxH = float.IsFinite(vpSize.Y) && vpSize.Y > 64f ? vpSize.Y - 16f : float.MaxValue;
+        float diameter = Math.Clamp(fontPx * 3.1f, 84f, MathF.Min(240f, MathF.Max(84f, maxW - 24f)));
+
+        float hintW = 0f;
+        float hintH = 0f;
+        if (primerHint is not null)
+        {
+            float hintPx = Math.Max(11f, fontPx * 0.42f);
+            Vector2 hs = measureHintText(hintPx, DynamicTextFitter.CanonicalizeDigits(primerHint));
+            hintW = hs.X;
+            hintH = Math.Max(16f, MathF.Ceiling(hs.Y) + 4f);
+        }
+
+        float rawW = Math.Max(editing ? 290f : 104f, Math.Max(diameter + 24f, hintW + 20f));
+        float extraH = (showSp ? 10f : 0f) + hintH + (editing ? 24f : 0f);
+        return new Vector2(
+            MathF.Min(MathF.Ceiling(rawW), maxW),
+            MathF.Min(MathF.Ceiling(diameter + 20f + extraH), maxH));
+    }
+
+    internal static Vector2 MeasureRadialDonut(int fontPx, string? primerHint, bool showSp, bool editing) =>
+        MeasureRadialDonutLayout(
+            fontPx, primerHint, showSp, editing, new Vector2(float.MaxValue, float.MaxValue),
+            static (px, s) => new Vector2(s.Length * px * 0.62f, px * 1.15f));
+
+    private static Vector2 MeasureRadialDonutForViewport(int fontPx, string? primerHint, bool showSp, bool editing, Vector2 vpSize)
+    {
+        var font = ImGui.GetFont();
+        return MeasureRadialDonutLayout(
+            fontPx, primerHint, showSp, editing, vpSize,
+            (px, t) => CalcTextSizeAt(font, px, t));
     }
 
     internal static Vector2 ComputeRadialCountdownOrigin(Vector2 center, double remaining, bool estimated, TabularMetrics numMetrics)
@@ -610,13 +706,108 @@ internal sealed class Dh5ReactionTimerUi
         return new Vector2(center.X - totalW * 0.5f, center.Y - numMetrics.LineH * 0.35f);
     }
 
-    private static void DrawRadialDonut(
+    internal static float SafeCircleChordWidth(float radius, float verticalOffset)
+    {
+        float absY = MathF.Abs(verticalOffset);
+        if (absY >= radius) return 0f;
+        return 2f * MathF.Sqrt(MathF.Max(0f, radius * radius - absY * absY));
+    }
+
+    internal static RadialInnerFit ComputeRadialInnerFit(
+        float diameter,
+        int fontPx,
+        bool hasGlyph,
+        bool isTabular,
+        double? remaining,
+        bool estimated,
+        string centerText,
+        string tag,
+        DynamicTextFitter fitter,
+        Func<float, string, Vector2> measureAtPx,
+        Func<float, TabularMetrics> getMetrics)
+    {
+        float radius = diameter * 0.5f - 6f;
+        float thickness = Math.Clamp(radius * 0.17f, 5f, 14f);
+        float innerHoleRadius = MathF.Max(14f, radius - thickness * 0.5f - 4f);
+
+        float glyphR = hasGlyph ? Math.Clamp(innerHoleRadius * 0.16f, 3.5f, 9f) : 0f;
+        float baseNumPx = Math.Clamp(fontPx * 0.95f, 12f, 96f);
+
+        // Inscribed chord width at ±36% of inner hole radius keeps text corners well inside the ring stroke.
+        float numAvailW = MathF.Max(14f, SafeCircleChordWidth(innerHoleRadius, innerHoleRadius * 0.36f) - 2f);
+        float numAvailH = MathF.Max(12f, innerHoleRadius * (hasGlyph ? 0.78f : 0.92f));
+
+        float numPx;
+        float numW;
+        float numH;
+        string displayCenter;
+
+        if (isTabular && remaining.HasValue)
+        {
+            TabularMetrics baseMetrics = getMetrics(baseNumPx);
+            float canonW = baseMetrics.MeasureCountdownWidth(remaining.Value, estimated);
+            float numScale = fitter.ComputeScale("donut:num", canonW, baseMetrics.LineH, numAvailW, numAvailH, minScale: 0.35f);
+            numPx = MathF.Max(8f, baseNumPx * numScale);
+            TabularMetrics fittedMetrics = numScale >= 0.999f ? baseMetrics : getMetrics(numPx);
+            numW = fittedMetrics.MeasureCountdownWidth(remaining.Value, estimated);
+            numH = fittedMetrics.LineH;
+
+            // Verify actual top/bottom corner chord containment; step down cleanly if needed.
+            float cornerChord = MathF.Max(12f, SafeCircleChordWidth(innerHoleRadius, numH * 0.52f) - 2f);
+            while (numScale > 0.35f + 1e-4f && numW > cornerChord + 0.25f)
+            {
+                numScale = MathF.Max(0.35f, MathF.Round((numScale - DynamicTextFitter.QuantizeStep) * DynamicTextFitter.QuantizeInvStep) / DynamicTextFitter.QuantizeInvStep);
+                numPx = MathF.Max(8f, baseNumPx * numScale);
+                fittedMetrics = getMetrics(numPx);
+                numW = fittedMetrics.MeasureCountdownWidth(remaining.Value, estimated);
+                numH = fittedMetrics.LineH;
+                cornerChord = MathF.Max(12f, SafeCircleChordWidth(innerHoleRadius, numH * 0.52f) - 2f);
+            }
+            displayCenter = "";
+        }
+        else
+        {
+            FittedText fittedNum = fitter.Fit(
+                "donut:num", centerText, baseNumPx, numAvailW, numAvailH,
+                (px, s) => { var v = measureAtPx(px, s); return (v.X, v.Y); },
+                minScale: 0.35f);
+            numPx = fittedNum.FontPx;
+            numW = fittedNum.MeasuredWidth;
+            numH = fittedNum.MeasuredHeight;
+            displayCenter = fittedNum.DisplayText;
+        }
+
+        float numOffsetY = -numH * 0.42f;
+        float tagOffsetY = numOffsetY + numH + 2f;
+        float maxTagBottom = innerHoleRadius * 0.88f;
+        float tagAvailH = MathF.Max(8f, maxTagBottom - tagOffsetY);
+        float baseTagPx = Math.Clamp(numPx * 0.42f, 9f, 22f);
+        float tagBottomY = MathF.Min(innerHoleRadius * 0.90f, tagOffsetY + MathF.Min(tagAvailH, baseTagPx * 1.15f));
+        float tagAvailW = MathF.Max(12f, SafeCircleChordWidth(innerHoleRadius, tagBottomY) - 2f);
+
+        FittedText fittedTag = fitter.Fit(
+            "donut:tag", tag, baseTagPx, tagAvailW, tagAvailH,
+            (px, s) => { var v = measureAtPx(px, s); return (v.X, v.Y); },
+            minScale: 0.45f);
+
+        float glyphCenterOffsetY = hasGlyph
+            ? MathF.Max(-innerHoleRadius + glyphR + 2f, numOffsetY - glyphR - 3f)
+            : 0f;
+
+        return new RadialInnerFit(
+            innerHoleRadius,
+            numPx, numW, numH, displayCenter,
+            fittedTag.FontPx, fittedTag.MeasuredWidth, fittedTag.MeasuredHeight, fittedTag.DisplayText,
+            glyphR, glyphCenterOffsetY, numOffsetY, tagOffsetY);
+    }
+
+    private void DrawRadialDonut(
         ImDrawListPtr dl, Vector2 pMin, Vector2 size, int fontPx, TimerView view, Settings s,
         UiThemePalette palette, HudAlertFrame alert, Vector4 accent, float alpha, float pulse, bool townPaused,
         string? primerHint, bool showSp, float spFraction, bool editing)
     {
         Vector2 pMax = pMin + size;
-        float diameter = Math.Clamp(fontPx * 3.1f, 84f, 240f);
+        float diameter = Math.Clamp(fontPx * 3.1f, 84f, MathF.Min(240f, MathF.Max(84f, size.X - 24f)));
         float radius = diameter * 0.5f - 6f;
         float thickness = Math.Clamp(radius * 0.17f, 5f, 14f);
         Vector2 center = new(pMin.X + size.X * 0.5f, pMin.Y + 10f + diameter * 0.5f);
@@ -639,49 +830,37 @@ internal sealed class Dh5ReactionTimerUi
         dl.AddRectFilled(pMin, pMax, U32(bgCol), 12f, ImDrawFlags.RoundCornersAll);
         dl.AddRect(pMin, pMax, U32(ringBorder), 12f, alert.Enlarged ? 2.5f : 1.25f, ImDrawFlags.RoundCornersAll);
 
-        // Single-arc background track (never multi-ring per Blascheck et al. 2019!)
-        dl.AddCircle(center, radius, U32(surf), 48, thickness);
+        dl.PushClipRect(pMin + new Vector2(2f, 2f), pMax - new Vector2(2f, 2f), true);
+        try
+        {
+            // Single-arc background track (never multi-ring per Blascheck et al. 2019!)
+            dl.AddCircle(center, radius, U32(surf), 48, thickness);
 
-        float frac = (float)HudPresentation.DepletionFraction(view);
-        float startAngle = -MathF.PI * 0.5f;
-        if (frac > 0.005f && !townPaused)
-        {
-            float endAngle = startAngle + MathF.PI * 2f * frac;
-            dl.PathClear();
-            dl.PathArcTo(center, radius, startAngle, endAngle, 48);
-            dl.PathStroke(U32(accent), thickness, ImDrawFlags.None);
-        }
-        else if (view.Mode == TimerMode.Expired && !townPaused)
-        {
-            dl.AddCircle(center, radius, U32(Vector4.Lerp(CrimsonCol, FlashGoldCol, pulse)), 48, thickness);
-        }
+            float frac = (float)HudPresentation.DepletionFraction(view);
+            float startAngle = -MathF.PI * 0.5f;
+            if (frac > 0.005f && !townPaused)
+            {
+                float endAngle = startAngle + MathF.PI * 2f * frac;
+                dl.PathClear();
+                dl.PathArcTo(center, radius, startAngle, endAngle, 48);
+                dl.PathStroke(U32(accent), thickness, ImDrawFlags.None);
+            }
+            else if (view.Mode == TimerMode.Expired && !townPaused)
+            {
+                dl.AddCircle(center, radius, U32(Vector4.Lerp(CrimsonCol, FlashGoldCol, pulse)), 48, thickness);
+            }
 
-        float warnFrac = (float)HudPresentation.WarningFraction(view, s.WarningSeconds);
-        if (warnFrac > 0f && warnFrac < 1f && !townPaused && view.Mode == TimerMode.Active)
-        {
-            float wa = startAngle + MathF.PI * 2f * warnFrac;
-            Vector2 dir = new(MathF.Cos(wa), MathF.Sin(wa));
-            dl.AddLine(center + dir * (radius - thickness * 0.65f), center + dir * (radius + thickness * 0.65f), U32(primary), 2f);
-        }
+            float warnFrac = (float)HudPresentation.WarningFraction(view, s.WarningSeconds);
+            if (warnFrac > 0f && warnFrac < 1f && !townPaused && view.Mode == TimerMode.Active)
+            {
+                float wa = startAngle + MathF.PI * 2f * warnFrac;
+                Vector2 dir = new(MathF.Cos(wa), MathF.Sin(wa));
+                dl.AddLine(center + dir * (radius - thickness * 0.65f), center + dir * (radius + thickness * 0.65f), U32(primary), 2f);
+            }
 
-        var font = ImGui.GetFont();
-        int numPx = (int)MathF.Round(Math.Clamp(fontPx * 0.95f, 12f, 96f));
-        var numMetrics = GetTabularMetrics(font, numPx);
-        float numH = numMetrics.LineH;
-
-        if (!townPaused && view.Reaction != Reaction.Any)
-        {
-            float glyphR = Math.Clamp(radius * 0.16f, 4f, 12f);
-            DrawVectorCvdGlyph(dl, view.Reaction, new Vector2(center.X, center.Y - numH * 0.55f - glyphR * 0.6f), glyphR, U32(accent));
-        }
-
-        if (IsTabularCountdown(view, townPaused))
-        {
-            Vector2 numOrigin = ComputeRadialCountdownOrigin(center, view.Remaining!.Value, view.Estimated, numMetrics);
-            DrawTabularCountdown(dl, font, numPx, numOrigin, U32(accent), null, view.Remaining.Value, view.Estimated, numMetrics);
-        }
-        else
-        {
+            var font = ImGui.GetFont();
+            bool hasGlyph = !townPaused && view.Reaction != Reaction.Any;
+            bool isTabular = IsTabularCountdown(view, townPaused);
             string centerText = townPaused
                 ? "TOWN"
                 : view.Mode switch
@@ -692,28 +871,58 @@ internal sealed class Dh5ReactionTimerUi
                     TimerMode.Error => "ERR",
                     _ => "READY"
                 };
-            Vector2 numSize = CalcTextSizeAt(font, numPx, centerText);
-            dl.AddText(font, numPx, new Vector2(center.X - numSize.X * 0.5f, center.Y - numH * 0.35f), U32(accent), centerText);
-        }
+            string tag = townPaused ? "PAUSED" : HudPresentation.ShortTag(view.Reaction);
 
-        string tag = townPaused ? "PAUSED" : HudPresentation.ShortTag(view.Reaction);
-        float tagPx = Math.Max(11f, numPx * 0.42f);
-        Vector2 tagSize = CalcTextSizeAt(font, tagPx, tag);
-        dl.AddText(font, tagPx, new Vector2(center.X - tagSize.X * 0.5f, center.Y + numH * 0.48f), U32(muted), tag);
+            RadialInnerFit inner = ComputeRadialInnerFit(
+                diameter, fontPx, hasGlyph, isTabular, view.Remaining, view.Estimated,
+                centerText, tag, _textFitter,
+                (px, str) => CalcTextSizeAt(font, px, str),
+                px => GetTabularMetrics(font, px));
 
-        float rowY = pMin.Y + 12f + diameter;
-        if (showSp)
-        {
-            DrawSpMicroBar(dl, new Vector2(pMin.X + 12f, rowY), size.X - 24f, spFraction, surf);
-            rowY += 9f;
+            if (hasGlyph && inner.GlyphRadius > 0f)
+            {
+                DrawVectorCvdGlyph(dl, view.Reaction, new Vector2(center.X, center.Y + inner.GlyphCenterOffsetY), inner.GlyphRadius, U32(accent));
+            }
+
+            if (isTabular)
+            {
+                var numMetrics = GetTabularMetrics(font, inner.NumPx);
+                Vector2 numOrigin = new(center.X - inner.NumWidth * 0.5f, center.Y + inner.NumOffsetY);
+                DrawTabularCountdown(dl, font, inner.NumPx, numOrigin, U32(accent), null, view.Remaining!.Value, view.Estimated, numMetrics);
+            }
+            else
+            {
+                dl.AddText(font, inner.NumPx, new Vector2(center.X - inner.NumWidth * 0.5f, center.Y + inner.NumOffsetY), U32(accent), inner.DisplayCenterText);
+            }
+
+            if (inner.DisplayTag.Length > 0)
+            {
+                dl.AddText(font, inner.TagPx, new Vector2(center.X - inner.TagWidth * 0.5f, center.Y + inner.TagOffsetY), U32(muted), inner.DisplayTag);
+            }
+
+            float rowY = pMin.Y + 12f + diameter;
+            if (showSp)
+            {
+                DrawSpMicroBar(dl, new Vector2(pMin.X + 12f, rowY), MathF.Max(16f, size.X - 24f), spFraction, surf);
+                rowY += 9f;
+            }
+            if (primerHint is not null)
+            {
+                float hintAvailW = MathF.Max(16f, size.X - 16f);
+                float hintAvailH = MathF.Max(12f, (pMax.Y - (editing ? 20f : 4f)) - rowY);
+                float baseHintPx = Math.Max(11f, fontPx * 0.42f);
+                FittedText fittedHint = _textFitter.Fit(
+                    "donut:hint", primerHint, baseHintPx, hintAvailW, hintAvailH,
+                    (px, str) => { var sz = CalcTextSizeAt(font, px, str); return (sz.X, sz.Y); });
+                float hx = pMin.X + MathF.Max(8f, (size.X - fittedHint.MeasuredWidth) * 0.5f);
+                dl.AddText(font, fittedHint.FontPx, new Vector2(hx, rowY), U32(primary), fittedHint.DisplayText);
+            }
+            if (editing) DrawEditFooter(dl, pMin, size, primary);
         }
-        if (primerHint is not null)
+        finally
         {
-            float hintPx = Math.Max(11f, fontPx * 0.42f);
-            Vector2 hs = CalcTextSizeAt(font, hintPx, primerHint);
-            dl.AddText(font, hintPx, new Vector2(pMin.X + (size.X - hs.X) * 0.5f, rowY), U32(primary), primerHint);
+            dl.PopClipRect();
         }
-        if (editing) DrawEditFooter(dl, pMin, size, primary);
     }
 
     private static void DrawSpMicroBar(ImDrawListPtr dl, Vector2 pos, float width, float fraction, Vector4 trackCol)
@@ -726,12 +935,30 @@ internal sealed class Dh5ReactionTimerUi
             dl.AddRectFilled(pos, new Vector2(pos.X + width * fraction, pMax.Y), U32(spCol), 2f, ImDrawFlags.RoundCornersAll);
     }
 
-    private static void DrawEditFooter(ImDrawListPtr dl, Vector2 pMin, Vector2 size, Vector4 primary)
+    private void DrawEditFooter(ImDrawListPtr dl, Vector2 pMin, Vector2 size, Vector4 primary)
     {
+        const string footerText = "DRAG • WHEEL FONT • CTRL+WHEEL ALPHA";
         var font = ImGui.GetFont();
-        dl.AddText(font, 11f, new Vector2(pMin.X + 8f, pMin.Y + size.Y - 17f), U32(primary), "DRAG • WHEEL FONT • CTRL+WHEEL ALPHA");
         Vector2 br = pMin + size;
-        dl.AddTriangleFilled(new Vector2(br.X - 12f, br.Y - 2f), new Vector2(br.X - 2f, br.Y - 12f), new Vector2(br.X - 2f, br.Y - 2f), U32(primary));
+        float availW = MathF.Max(16f, size.X - 24f);
+        FittedText fitted = _textFitter.Fit(
+            "hud:edit-footer", footerText, 11f, availW, 15f,
+            (px, str) => { var sz = CalcTextSizeAt(font, px, str); return (sz.X, sz.Y); });
+
+        dl.PushClipRect(pMin + new Vector2(2f, 2f), br - new Vector2(2f, 2f), true);
+        try
+        {
+            if (fitted.DisplayText.Length > 0)
+            {
+                float fy = pMin.Y + size.Y - MathF.Max(15f, fitted.MeasuredHeight + 3f);
+                dl.AddText(font, fitted.FontPx, new Vector2(pMin.X + 8f, fy), U32(primary), fitted.DisplayText);
+            }
+            dl.AddTriangleFilled(new Vector2(br.X - 12f, br.Y - 2f), new Vector2(br.X - 2f, br.Y - 12f), new Vector2(br.X - 2f, br.Y - 2f), U32(primary));
+        }
+        finally
+        {
+            dl.PopClipRect();
+        }
     }
 
     private void HandleInteractiveHud(Settings s, Vector2 hudMin, Vector2 hudSize, Vector2 vpPos, Vector2 vpSize, UiThemePalette palette, double now)
@@ -806,8 +1033,19 @@ internal sealed class Dh5ReactionTimerUi
                     }
 
                     var dl = ImGui.GetForegroundDrawList();
+                    var font = ImGui.GetFont();
                     string lockText = $"{Math.Ceiling(Math.Max(0, _editUntil - now)):0}s";
-                    dl.AddText(ImGui.GetFont(), 11f, new Vector2(hudMin.X + hudSize.X - 24f, hudMin.Y + 4f), U32(ToVec4(palette.Primary)), lockText);
+                    Vector2 lockSize = CalcTextSizeAt(font, 11f, DynamicTextFitter.CanonicalizeDigits(lockText));
+                    dl.PushClipRect(hudMin + new Vector2(2f, 2f), hudMin + hudSize - new Vector2(2f, 2f), true);
+                    try
+                    {
+                        float lx = hudMin.X + MathF.Max(4f, hudSize.X - lockSize.X - 6f);
+                        dl.AddText(font, 11f, new Vector2(lx, hudMin.Y + 4f), U32(ToVec4(palette.Primary)), lockText);
+                    }
+                    finally
+                    {
+                        dl.PopClipRect();
+                    }
                 }
             }
             finally
@@ -825,8 +1063,11 @@ internal sealed class Dh5ReactionTimerUi
     private void RenderQuickRespikePill(Vector2 hudMin, Vector2 hudSize, Vector2 vpPos, Vector2 vpSize, UiThemePalette palette, PrimerColor primer)
     {
         string label = primer != PrimerColor.None ? $"Re-Spike ({primer})" : "Quick Re-Spike";
-        float pillW = primer != PrimerColor.None ? 176f : 148f;
-        const float pillH = 28f; // WCAG 2.5.8 >= 24px minimum target size
+        var style = ImGui.GetStyle();
+        Vector2 labelSize = ImGui.CalcTextSize(label, true);
+        float maxPillW = MathF.Max(148f, vpSize.X - 16f);
+        float pillW = Math.Clamp(MathF.Ceiling(labelSize.X + MathF.Max(28f, style.FramePadding.X * 2f + 16f)), 148f, maxPillW);
+        float pillH = MathF.Max(28f, MathF.Ceiling(labelSize.Y + MathF.Max(12f, style.FramePadding.Y * 2f + 4f))); // WCAG 2.5.8 >= 24px minimum target size
         float posX = Math.Clamp(hudMin.X + (hudSize.X - pillW) * 0.5f, vpPos.X, Math.Max(vpPos.X, vpPos.X + vpSize.X - pillW));
         float belowY = hudMin.Y + hudSize.Y + 6f;
         float posY = belowY + pillH <= vpPos.Y + vpSize.Y
@@ -871,25 +1112,88 @@ internal sealed class Dh5ReactionTimerUi
         }
     }
 
+    private static Vector2 FitButtonSize(string label, float minWidth = 0f, float minHeight = 0f)
+    {
+        var style = ImGui.GetStyle();
+        Vector2 textSz = ImGui.CalcTextSize(label, true);
+        float w = MathF.Max(minWidth, MathF.Ceiling(textSz.X + style.FramePadding.X * 2f + 10f));
+        float h = MathF.Max(minHeight, MathF.Ceiling(textSz.Y + style.FramePadding.Y * 2f + 4f));
+        return new Vector2(w, h);
+    }
+
+    private static Vector2 FitMaxButtonSize(string labelA, string labelB, float minWidth = 0f, float minHeight = 0f)
+    {
+        Vector2 a = FitButtonSize(labelA, minWidth, minHeight);
+        Vector2 b = FitButtonSize(labelB, minWidth, minHeight);
+        return new Vector2(MathF.Max(a.X, b.X), MathF.Max(a.Y, b.Y));
+    }
+
+    private static void SameLineIfFits(float nextItemWidth)
+    {
+        var style = ImGui.GetStyle();
+        float lastRight = ImGui.GetItemRectMax().X;
+        float contentRight = ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X;
+        if (lastRight + style.ItemSpacing.X + nextItemWidth <= contentRight)
+            ImGui.SameLine();
+    }
+
+    private static void TextColoredWrapped(Vector4 color, string text)
+    {
+        ImGui.PushTextWrapPos(0f);
+        try { ImGui.TextColored(color, text); }
+        finally { ImGui.PopTextWrapPos(); }
+    }
+
+    private static float MeasureColumnWidth(string header, string sampleContent, float minWidth)
+    {
+        var style = ImGui.GetStyle();
+        float pad = style.CellPadding.X * 2f + 14f;
+        float wHeader = ImGui.CalcTextSize(header, true).X + pad;
+        float wSample = ImGui.CalcTextSize(sampleContent, true).X + pad;
+        return MathF.Ceiling(MathF.Max(minWidth, MathF.Max(wHeader, wSample)));
+    }
+
+    // ImGui.InputInt with step=1 renders [-] and [+] buttons (GetFrameHeight() * 2); ensure 2-digit values (Bar 10..20, Slot 10) never clip.
+    internal static float ComputeTwoDigitStepperColumnWidth(
+        float twoDigitWidth,
+        float frameHeight,
+        float itemInnerSpacingX,
+        float framePaddingX,
+        float headerWidthWithPadding)
+    {
+        float stepperMinW = MathF.Ceiling(
+            twoDigitWidth +
+            (frameHeight * 2f) +
+            (itemInnerSpacingX * 2f) +
+            (framePaddingX * 2f) +
+            12f);
+        return MathF.Max(MathF.Max(108f, headerWidthWithPadding), stepperMinW);
+    }
+
     private void RenderControlWindow(Dh5Plugin plugin, Dh5HudSnapshot snap, Settings settings, UiThemePalette palette, double now)
     {
         bool quickCastOpen = false;
         PushTheme(palette);
         try
         {
+            var vp = ImGui.GetMainViewport();
+            float dpiScale = Math.Clamp(ImGui.GetFontSize() / 13f, 1.0f, 2.2f);
+            Vector2 scaledDefaultSize = new(
+                MathF.Min(MathF.Ceiling(DefaultControlWindowSize.X * dpiScale), MathF.Max(360f, vp.Size.X - 32f)),
+                MathF.Min(MathF.Ceiling(DefaultControlWindowSize.Y * dpiScale), MathF.Max(300f, vp.Size.Y - 32f)));
+
             if (_resetWindowPending)
             {
                 _resetWindowPending = false;
-                var vp = ImGui.GetMainViewport();
                 Vector2 centered = vp.Pos + new Vector2(
-                    Math.Max(0f, (vp.Size.X - DefaultControlWindowSize.X) * 0.5f),
-                    Math.Max(0f, (vp.Size.Y - DefaultControlWindowSize.Y) * 0.5f));
+                    Math.Max(0f, (vp.Size.X - scaledDefaultSize.X) * 0.5f),
+                    Math.Max(0f, (vp.Size.Y - scaledDefaultSize.Y) * 0.5f));
                 ImGui.SetNextWindowPos(centered, ImGuiCond.Always);
-                ImGui.SetNextWindowSize(DefaultControlWindowSize, ImGuiCond.Always);
+                ImGui.SetNextWindowSize(scaledDefaultSize, ImGuiCond.Always);
             }
             else
             {
-                ImGui.SetNextWindowSize(DefaultControlWindowSize, ImGuiCond.FirstUseEver);
+                ImGui.SetNextWindowSize(scaledDefaultSize, ImGuiCond.FirstUseEver);
             }
 
             bool visible = plugin.WindowVisible;
@@ -935,7 +1239,7 @@ internal sealed class Dh5ReactionTimerUi
                     if (!string.IsNullOrWhiteSpace(_statusMessage))
                     {
                         ImGui.Separator();
-                        ImGui.TextColored(ToVec4(palette.Primary), _statusMessage);
+                        TextColoredWrapped(ToVec4(palette.Primary), _statusMessage);
                     }
                 }
                 else
@@ -960,7 +1264,7 @@ internal sealed class Dh5ReactionTimerUi
         }
     }
 
-    private static void RenderHeaderStrip(Dh5HudSnapshot snap, UiThemePalette palette, double now)
+    private void RenderHeaderStrip(Dh5HudSnapshot snap, UiThemePalette palette, double now)
     {
         var view = HudPresentation.LiveViewForRender(snap.View, now);
         bool townPaused = view.InTown && view.Mode == TimerMode.Paused;
@@ -971,37 +1275,64 @@ internal sealed class Dh5ReactionTimerUi
 
         var font = ImGui.GetFont();
         float fontPx = ImGui.GetFontSize();
-        int fontPxInt = Math.Max(10, (int)MathF.Round(fontPx));
-        var metrics = GetTabularMetrics(font, fontPxInt);
-        float badgeColW = ComputeHeaderBadgeColumnWidth(metrics, t => CalcTextSizeAt(font, fontPx, t));
+        var metrics = GetTabularMetrics(font, fontPx);
+        float availW = MathF.Max(80f, ImGui.GetContentRegionAvail().X);
+        float badgeColW = MathF.Min(availW, ComputeHeaderBadgeColumnWidth(metrics, t => CalcTextSizeAt(font, fontPx, t)));
 
         float startLocalX = ImGui.GetCursorPosX();
         Vector2 screenPos = ImGui.GetCursorScreenPos();
         var dl = ImGui.GetWindowDrawList();
         uint colU32 = U32(col);
 
-        if (IsTabularCountdown(view, townPaused))
+        dl.PushClipRect(screenPos, new Vector2(screenPos.X + badgeColW, screenPos.Y + metrics.LineH + 2f), true);
+        try
         {
-            string prefix = $"{HudPresentation.CvdSymbol(view.Reaction)} {CountdownPrefix(view, false)}";
-            dl.AddText(font, fontPx, screenPos, colU32, prefix);
-            float prefixW = metrics.GetPrefixWidth(prefix, t => CalcTextSizeAt(font, fontPx, t));
-            DrawTabularCountdown(dl, font, fontPx, new Vector2(screenPos.X + prefixW, screenPos.Y),
-                colU32, null, view.Remaining!.Value, view.Estimated, metrics);
+            if (IsTabularCountdown(view, townPaused))
+            {
+                string prefix = $"{HudPresentation.CvdSymbol(view.Reaction)} {CountdownPrefix(view, false)}";
+                float canonW = metrics.GetPrefixWidth(prefix, t => CalcTextSizeAt(font, fontPx, t)) +
+                               metrics.MeasureCountdownWidth(view.Remaining!.Value, view.Estimated);
+                float scale = _textFitter.ComputeScale("ctrl:header-badge", canonW, metrics.LineH, badgeColW, metrics.LineH + 2f);
+                float drawPx = MathF.Max(8f, fontPx * scale);
+                var drawMetrics = scale >= 0.999f ? metrics : GetTabularMetrics(font, drawPx);
+                dl.AddText(font, drawPx, screenPos, colU32, prefix);
+                float prefixW = drawMetrics.GetPrefixWidth(prefix, t => CalcTextSizeAt(font, drawPx, t));
+                DrawTabularCountdown(dl, font, drawPx, new Vector2(screenPos.X + prefixW, screenPos.Y),
+                    colU32, null, view.Remaining!.Value, view.Estimated, drawMetrics);
+            }
+            else
+            {
+                string badge = $"{HudPresentation.CvdSymbol(view.Reaction)} {HudPresentation.Text(view, false)}";
+                FittedText fitted = _textFitter.Fit(
+                    "ctrl:header-badge", badge, fontPx, badgeColW, metrics.LineH + 2f,
+                    (px, str) => { var sz = CalcTextSizeAt(font, px, str); return (sz.X, sz.Y); });
+                dl.AddText(font, fitted.FontPx, screenPos, colU32, fitted.DisplayText);
+            }
         }
-        else
+        finally
         {
-            string badge = $"{HudPresentation.CvdSymbol(view.Reaction)} {HudPresentation.Text(view, false)}";
-            dl.AddText(font, fontPx, screenPos, colU32, badge);
+            dl.PopClipRect();
         }
 
         // Fixed X column prevents proportional-digit twitch on "• Detail" and "• SP".
         ImGui.Dummy(new Vector2(badgeColW, metrics.LineH));
-        ImGui.SameLine(startLocalX + badgeColW + 8f);
-        ImGui.TextColored(muted, $"•  {view.Detail}");
+        string detailStr = $"•  {view.Detail}";
+        float detailW = ImGui.CalcTextSize(detailStr, true).X;
+        if (badgeColW + 8f + detailW <= availW)
+        {
+            ImGui.SameLine(startLocalX + badgeColW + 8f);
+            ImGui.TextColored(muted, detailStr);
+        }
+        else
+        {
+            TextColoredWrapped(muted, detailStr);
+        }
+
         if (snap.SpellPointsMax is > 0 && snap.SpellPointsCurrent.HasValue)
         {
-            ImGui.SameLine();
-            ImGui.TextColored(AstralBlue, $"  •  SP {snap.SpellPointsCurrent}/{snap.SpellPointsMax}");
+            string spStr = $"  •  SP {snap.SpellPointsCurrent}/{snap.SpellPointsMax}";
+            SameLineIfFits(ImGui.CalcTextSize(spStr, true).X);
+            ImGui.TextColored(AstralBlue, spStr);
         }
         ImGui.Spacing();
     }
@@ -1054,10 +1385,14 @@ internal sealed class Dh5ReactionTimerUi
         ImGui.Separator();
         ImGui.Spacing();
 
-        if (ImGui.Button("Preview (12s + Alert)", new Vector2(165, 30))) StartPreview();
-        ImGui.SameLine();
+        Vector2 previewBtnSz = FitButtonSize("Preview (12s + Alert)", 0f, 30f);
+        Vector2 editBtnSz = FitMaxButtonSize("Lock HUD Now", "Move / Resize (20s)", 0f, 30f);
+        Vector2 resetBtnSz = FitButtonSize("Reset Layout", 0f, 30f);
+
+        if (ImGui.Button("Preview (12s + Alert)", previewBtnSz)) StartPreview();
+        SameLineIfFits(editBtnSz.X);
         bool editing = now < _editUntil;
-        if (ImGui.Button(editing ? "Lock HUD Now" : "Move / Resize (20s)", new Vector2(165, 30)))
+        if (ImGui.Button(editing ? "Lock HUD Now" : "Move / Resize (20s)", editBtnSz))
         {
             if (editing)
             {
@@ -1069,13 +1404,13 @@ internal sealed class Dh5ReactionTimerUi
                 StartEditMode();
             }
         }
-        ImGui.SameLine();
-        if (ImGui.Button("Reset Layout", new Vector2(120, 30)))
+        SameLineIfFits(resetBtnSz.X);
+        if (ImGui.Button("Reset Layout", resetBtnSz))
         {
             _engine.ResetHudLayout();
             ResetLayout();
         }
-        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant), "While Move/Resize is active: drag HUD, scroll wheel for font px, Ctrl+wheel for opacity.");
+        TextColoredWrapped(ToVec4(palette.OnSurfaceVariant), "While Move/Resize is active: drag HUD, scroll wheel for font px, Ctrl+wheel for opacity.");
     }
 
     private void RenderSpikesTab(Dh5HudSnapshot snap, Settings readOnlySettings, UiThemePalette palette)
@@ -1103,16 +1438,16 @@ internal sealed class Dh5ReactionTimerUi
 
         ImGui.Spacing();
         ImGui.Separator();
-        ImGui.TextColored(ToVec4(palette.Primary), "Alchemist Reaction Primer Reference (CVD-Safe)");
-        ImGui.TextColored(PyriteCol, "  ▲ PYR  Pyrite    (Crimsonite + Gildleaf)  → Cast Ceruleite to break");
-        ImGui.TextColored(OrchidiumCol, "  ◆ ORC  Orchidium (Crimsonite + Ceruleite) → Cast Gildleaf to break");
-        ImGui.TextColored(VerdaniteCol, "  ✚ VRD  Verdanite (Gildleaf + Ceruleite)   → Cast Crimsonite to break");
+        TextColoredWrapped(ToVec4(palette.Primary), "Alchemist Reaction Primer Reference (CVD-Safe)");
+        TextColoredWrapped(PyriteCol, "  ▲ PYR  Pyrite    (Crimsonite + Gildleaf)  → Cast Ceruleite to break");
+        TextColoredWrapped(OrchidiumCol, "  ◆ ORC  Orchidium (Crimsonite + Ceruleite) → Cast Gildleaf to break");
+        TextColoredWrapped(VerdaniteCol, "  ✚ VRD  Verdanite (Gildleaf + Ceruleite)   → Cast Crimsonite to break");
         if (snap.View.BaseStance != Reaction.Any)
         {
             string? next = ReactionMatcher.NextPrimerFor(snap.View.BaseStance);
             string predictedSuffix = snap.PredictedNextSpike.HasValue ? $"  →  Next Spike: {snap.PredictedNextSpike.Value}" : "";
             ImGui.Spacing();
-            ImGui.TextColored(ToVec4(palette.Primary), $"Active Stance: {snap.View.BaseStance}  →  Cast {next}{predictedSuffix}");
+            TextColoredWrapped(ToVec4(palette.Primary), $"Active Stance: {snap.View.BaseStance}  →  Cast {next}{predictedSuffix}");
         }
     }
 
@@ -1132,16 +1467,19 @@ internal sealed class Dh5ReactionTimerUi
         string currentHotkey = string.IsNullOrEmpty(readOnlySettings.QuickRespikeHotkey)
             ? "(Unassigned)"
             : readOnlySettings.QuickRespikeHotkey;
-        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant), $"Quick Re-Spike Hotkey: {currentHotkey}");
-        ImGui.SameLine();
         string recLabel = _capturingHotkey ? "Press key... (Esc cancels)" : "Record Hotkey";
-        if (ImGui.Button(recLabel, new Vector2(185, 26)))
+        Vector2 recBtnSz = FitMaxButtonSize("Press key... (Esc cancels)", "Record Hotkey", 0f, 26f);
+        Vector2 clearBtnSz = FitButtonSize("Clear##Hotkey", 0f, 26f);
+
+        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant), $"Quick Re-Spike Hotkey: {currentHotkey}");
+        SameLineIfFits(recBtnSz.X);
+        if (ImGui.Button(recLabel, recBtnSz))
         {
             _capturingHotkey = !_capturingHotkey;
             _engine.HotkeyCaptureActive = _capturingHotkey;
         }
-        ImGui.SameLine();
-        if (ImGui.Button("Clear##Hotkey", new Vector2(65, 26)))
+        SameLineIfFits(clearBtnSz.X);
+        if (ImGui.Button("Clear##Hotkey", clearBtnSz))
         {
             _capturingHotkey = false;
             _engine.HotkeyCaptureActive = false;
@@ -1170,7 +1508,9 @@ internal sealed class Dh5ReactionTimerUi
         }
 
         ImGui.Spacing();
-        if (ImGui.Button("Scan Hotbars & Spellbook for Primers", new Vector2(250, 28)))
+        Vector2 scanBtnSz = FitButtonSize("Scan Hotbars & Spellbook for Primers", 0f, 28f);
+        Vector2 testBtnSz = FitButtonSize("Test Quick Re-Spike Now", 0f, 28f);
+        if (ImGui.Button("Scan Hotbars & Spellbook for Primers", scanBtnSz))
         {
             PrimerScanResult scan = _engine.ScanForPrimerSpells();
             if (scan.FoundCount > 0)
@@ -1205,21 +1545,31 @@ internal sealed class Dh5ReactionTimerUi
                 _statusMessage = $"No primer spells found (scanned {scan.HotbarSlotsScanned} hotbar slots, {scan.SpellbookSpellsScanned} spellbook entries).";
             }
         }
-        ImGui.SameLine();
-        if (ImGui.Button("Test Quick Re-Spike Now", new Vector2(180, 28)))
+        SameLineIfFits(testBtnSz.X);
+        if (ImGui.Button("Test Quick Re-Spike Now", testBtnSz))
             _engine.TryInvokeQuickRespike(out _statusMessage);
 
         ImGui.Spacing();
-        ImGui.TextColored(ToVec4(palette.Primary), "Stance-Aware Primer Slots (Bar 1–20 / Slot 1–10, or Spell DID)");
+        TextColoredWrapped(ToVec4(palette.Primary), "Stance-Aware Primer Slots (Bar 1–20 / Slot 1–10, or Spell DID)");
 
         if (ImGui.BeginTable("##PrimerTargetsTable", 4, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
         {
             try
             {
+                var tblStyle = ImGui.GetStyle();
+                float twoDigitW = ImGui.CalcTextSize("88").X;
+                float barColW = ComputeTwoDigitStepperColumnWidth(
+                    twoDigitW, ImGui.GetFrameHeight(), tblStyle.ItemInnerSpacing.X, tblStyle.FramePadding.X,
+                    MeasureColumnWidth("Bar (0–20)", "88", 108f));
+                float slotColW = ComputeTwoDigitStepperColumnWidth(
+                    twoDigitW, ImGui.GetFrameHeight(), tblStyle.ItemInnerSpacing.X, tblStyle.FramePadding.X,
+                    MeasureColumnWidth("Slot (0–10)", "88", 108f));
+                float didColW = MeasureColumnWidth("Spell DID", "1888888888", 108f);
+
                 ImGui.TableSetupColumn("Primer (Breaks Stance)", ImGuiTableColumnFlags.WidthStretch, 1.5f);
-                ImGui.TableSetupColumn("Bar (0–20)", ImGuiTableColumnFlags.WidthFixed, 92);
-                ImGui.TableSetupColumn("Slot (0–10)", ImGuiTableColumnFlags.WidthFixed, 92);
-                ImGui.TableSetupColumn("Spell DID", ImGuiTableColumnFlags.WidthFixed, 108);
+                ImGui.TableSetupColumn("Bar (0–20)", ImGuiTableColumnFlags.WidthFixed, barColW);
+                ImGui.TableSetupColumn("Slot (0–10)", ImGuiTableColumnFlags.WidthFixed, slotColW);
+                ImGui.TableSetupColumn("Spell DID", ImGuiTableColumnFlags.WidthFixed, didColW);
                 ImGui.TableHeadersRow();
 
                 RenderPrimerRow("Crimsonite (Verdanite)", CrimsonCol, "red",
@@ -1247,7 +1597,7 @@ internal sealed class Dh5ReactionTimerUi
             : previewResolved.SpellDid > 0
                 ? $"Spell DID {previewResolved.SpellDid}"
                 : previewResolved.Source;
-        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant),
+        TextColoredWrapped(ToVec4(palette.OnSurfaceVariant),
             $"Current Stance: {snap.View.BaseStance}  →  Active Target: {(previewResolved.Primer != PrimerColor.None ? previewResolved.Primer + " " : "")}({resolvedDesc})");
 
         ImGui.Spacing();
@@ -1262,7 +1612,8 @@ internal sealed class Dh5ReactionTimerUi
                 Edit().QuickRespikeSlot = slot;
 
             int spellDid = readOnlySettings.QuickRespikeSpellDid;
-            ImGui.SetNextItemWidth(160);
+            float didInputW = MathF.Max(160f, ImGui.CalcTextSize("1888888888").X + ImGui.GetStyle().FramePadding.X * 2f + 16f);
+            ImGui.SetNextItemWidth(didInputW);
             if (ImGui.InputInt("Generic Spell DID (0 = unset)", ref spellDid, 0, 0))
                 Edit().QuickRespikeSpellDid = Math.Max(0, spellDid);
         }
@@ -1272,15 +1623,15 @@ internal sealed class Dh5ReactionTimerUi
         ImGui.Spacing();
         ImGui.Separator();
         Vector4 muted = ToVec4(palette.OnSurfaceVariant);
-        ImGui.TextColored(ToVec4(palette.Primary), "Chat Commands (/alch)");
-        ImGui.TextColored(muted, "  /alch status                     — Show current spike, Alch lv, stance, next spike, SP");
-        ImGui.TextColored(muted, "  /alch warn <0-10>                — Set pre-expiry warning seconds");
-        ImGui.TextColored(muted, "  /alch hud [on|off|pill|donut]    — Toggle HUD or switch gauge mode");
-        ImGui.TextColored(muted, "  /alch autohide [on|off]          — Toggle auto-hide idle HUD on non-Alchemists");
-        ImGui.TextColored(muted, "  /alch town [on|off]              — Toggle town/shrine alert suppression");
-        ImGui.TextColored(muted, "  /alch theme <eberron|cannith|feywild> — Switch DDO Material Dark theme");
-        ImGui.TextColored(muted, "  /alch respike                    — Trigger stance-aware Quick Re-Spike");
-        ImGui.TextColored(muted, "  /alch reset                      — Reset HUD position, size, and opacity");
+        TextColoredWrapped(ToVec4(palette.Primary), "Chat Commands (/alch)");
+        TextColoredWrapped(muted, "  /alch status                     — Show current spike, Alch lv, stance, next spike, SP");
+        TextColoredWrapped(muted, "  /alch warn <0-10>                — Set pre-expiry warning seconds");
+        TextColoredWrapped(muted, "  /alch hud [on|off|pill|donut]    — Toggle HUD or switch gauge mode");
+        TextColoredWrapped(muted, "  /alch autohide [on|off]          — Toggle auto-hide idle HUD on non-Alchemists");
+        TextColoredWrapped(muted, "  /alch town [on|off]              — Toggle town/shrine alert suppression");
+        TextColoredWrapped(muted, "  /alch theme <eberron|cannith|feywild> — Switch DDO Material Dark theme");
+        TextColoredWrapped(muted, "  /alch respike                    — Trigger stance-aware Quick Re-Spike");
+        TextColoredWrapped(muted, "  /alch reset                      — Reset HUD position, size, and opacity");
     }
 
     private static void RenderPrimerRow(
@@ -1387,22 +1738,28 @@ internal sealed class Dh5ReactionTimerUi
         string nextSpike = snap.PredictedNextSpike.HasValue ? snap.PredictedNextSpike.Value.ToString() : "—";
         string profile = string.IsNullOrEmpty(_engine.ActiveCharacterKey) ? "(default)" : _engine.ActiveCharacterKey;
 
-        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant),
+        TextColoredWrapped(ToVec4(palette.OnSurfaceVariant),
             $"Character: {charLabel} | Town: {(snap.InTown ? "Yes" : "No")} | /alch: {(_engine.ChatCommandRegistered ? "Active" : "Unavailable")}");
-        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant),
+        TextColoredWrapped(ToVec4(palette.OnSurfaceVariant),
             $"Alch Lv: {alchLv} | Engine Stance: {snap.EngineStance} | Last Primer: {snap.MostRecentPrimer} | Next Spike: {nextSpike}");
-        ImGui.TextColored(ToVec4(palette.OnSurfaceVariant), $"Profile: {profile}");
+        TextColoredWrapped(ToVec4(palette.OnSurfaceVariant), $"Profile: {profile}");
         ImGui.Spacing();
 
-        if (ImGui.BeginTable("##EffectsTable", 5, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY, new Vector2(0, 185)))
+        float tableH = MathF.Max(185f, MathF.Ceiling(ImGui.GetTextLineHeightWithSpacing() * 9.5f));
+        if (ImGui.BeginTable("##EffectsTable", 5, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY, new Vector2(0, tableH)))
         {
             try
             {
-                ImGui.TableSetupColumn("DID", ImGuiTableColumnFlags.WidthFixed, 75);
+                float didW = MeasureColumnWidth("DID", "1888888888", 75f);
+                float durW = MeasureColumnWidth("Dur", "888.8", 48f);
+                float seenW = MeasureColumnWidth("Seen", "Saved", 58f);
+                float ovrW = MeasureColumnWidth("Override", "Orchidium", 82f);
+
+                ImGui.TableSetupColumn("DID", ImGuiTableColumnFlags.WidthFixed, didW);
                 ImGui.TableSetupColumn("Name", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Dur", ImGuiTableColumnFlags.WidthFixed, 48);
-                ImGui.TableSetupColumn("Seen", ImGuiTableColumnFlags.WidthFixed, 58);
-                ImGui.TableSetupColumn("Override", ImGuiTableColumnFlags.WidthFixed, 82);
+                ImGui.TableSetupColumn("Dur", ImGuiTableColumnFlags.WidthFixed, durW);
+                ImGui.TableSetupColumn("Seen", ImGuiTableColumnFlags.WidthFixed, seenW);
+                ImGui.TableSetupColumn("Override", ImGuiTableColumnFlags.WidthFixed, ovrW);
                 ImGui.TableHeadersRow();
 
                 var effects = _engine.GetEffects().ToDictionary(x => x.Did);
@@ -1442,10 +1799,17 @@ internal sealed class Dh5ReactionTimerUi
         }
 
         ImGui.Spacing();
-        ImGui.SetNextItemWidth(130);
+        var style = ImGui.GetStyle();
+        float comboW = MathF.Max(130f, MathF.Ceiling(ImGui.CalcTextSize("Orchidium").X + style.FramePadding.X * 2f + ImGui.GetFrameHeight() + 14f));
+        Vector2 trackBtnSz = FitButtonSize("Track Selected", 0f, 28f);
+        Vector2 clearOvrBtnSz = FitButtonSize("Clear Override", 0f, 28f);
+        Vector2 scanEffBtnSz = FitButtonSize("Rescan Effects", 0f, 28f);
+        Vector2 exportBtnSz = FitButtonSize("Export JSON", 0f, 28f);
+
+        ImGui.SetNextItemWidth(comboW);
         ImGui.Combo("##OverrideReaction", ref _selectedReactionIndex, ReactionNames, ReactionNames.Length);
-        ImGui.SameLine();
-        if (ImGui.Button("Track Selected", new Vector2(118, 28)))
+        SameLineIfFits(trackBtnSz.X);
+        if (ImGui.Button("Track Selected", trackBtnSz))
         {
             if (_selectedEffectDid == 0) _statusMessage = "Select an effect row first.";
             else
@@ -1456,8 +1820,8 @@ internal sealed class Dh5ReactionTimerUi
                 _statusMessage = $"Mapped DID {_selectedEffectDid} -> {(Reaction)_selectedReactionIndex}.";
             }
         }
-        ImGui.SameLine();
-        if (ImGui.Button("Clear Override", new Vector2(118, 28)))
+        SameLineIfFits(clearOvrBtnSz.X);
+        if (ImGui.Button("Clear Override", clearOvrBtnSz))
         {
             if (_selectedEffectDid != 0 && readOnlySettings.EffectMappings.ContainsKey(_selectedEffectDid))
             {
@@ -1467,8 +1831,14 @@ internal sealed class Dh5ReactionTimerUi
                 _statusMessage = $"Cleared override for DID {_selectedEffectDid}.";
             }
         }
-        ImGui.SameLine();
-        if (ImGui.Button("Export JSON", new Vector2(105, 28)))
+        SameLineIfFits(scanEffBtnSz.X);
+        if (ImGui.Button("Rescan Effects", scanEffBtnSz))
+        {
+            _engine.RequestEffectRescan();
+            _statusMessage = "Requested one-shot active effects scan.";
+        }
+        SameLineIfFits(exportBtnSz.X);
+        if (ImGui.Button("Export JSON", exportBtnSz))
         {
             try { _statusMessage = "Exported: " + _engine.ExportDiagnostics(); }
             catch (Exception e) { _statusMessage = "Export failed: " + e.Message; }

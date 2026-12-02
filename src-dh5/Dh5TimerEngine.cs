@@ -18,7 +18,7 @@ namespace VoK.ReactionTimer;
 
 internal sealed record EffectInfo(int Did, string Name, double? Duration, double LastSeen);
 internal sealed record EffectMessage(int Kind, int Id = 0, int Did = 0, double? Duration = null,
-    double Remaining = 0, bool Paused = false, double ReceivedAt = 0);
+    double Remaining = 0, bool Paused = false, double ReceivedAt = 0, double? ApplicationTimestamp = null);
 
 internal sealed record Dh5HudSnapshot(
     TimerView View,
@@ -58,11 +58,40 @@ internal sealed class Dh5TimerEngine : IDisposable
 {
     private const uint MbIconExclamation = 0x00000030u;
     private const int SaveDebounceMs = 250;
+    private const int MaxEmptySeedChecks = 3;
+    private const int MaxEffectsCacheEntries = 512;
     private const uint ActionSpellModifier2FlagsPropertyId = 0x1000A810u;
     private const uint SpellModifier2TypesPropertyId = 0x1000A815u;
-    private const uint SpellMasterPropertyId = 0x100011CBu;
+    private const uint SpellPropertyId = 0x100011AFu;
     private const uint UsageUsableActionPropertyId = 0x10001AE9u;
+    private const uint SpellMasterPropertyId = 0x100011CBu;
+    private const uint SpellArrayPropertyId = 0x100011ADu;
+    private const uint FeatGrantedSpellPropertyId = 0x1000354Du;
+    private const uint FeatGrantedSpellsArrayPropertyId = 0x100087D6u;
+    private const uint FeatBaseFeatPropertyId = 0x10001809u;
+    private const uint EnhancementCellFeatPropertyId = 0x10005CFDu;
+    private const uint EnhancementCellFeatArrayPropertyId = 0x10005CFBu;
+    private const uint FeatPropertyId = 0x10001801u;
+    private const uint FeatActivePropertyId = 0x10001808u;
+    private const uint ActionIsActivePropertyId = 0x10001AE6u;
+    private const uint NamePropertyId = 0x0000011Cu;
+    private const uint NameQualifiedPropertyId = 0x100018AAu;
     private const uint ActionNamePropertyId = 0x10001A56u;
+    private const uint EffectNamePropertyId = 0x1000048Du;
+    private const uint AdvancementSpellPropertyId = 0x100012E8u;
+    private const uint AdvancementGrsSpellTrainedPropertyId = 0x100025BDu;
+    private const uint StartingSpellPreparedEntryPropertyId = 0x10001891u;
+    private const uint AdvancementSpellArrayPropertyId = 0x10001529u;
+    private const uint GrantedFeatPropertyId = 0x10001516u;
+    private const uint AdvancementFeatPropertyId = 0x100012EBu;
+    private const uint AdvancementGrsFeatTrainedPropertyId = 0x100025BEu;
+    private const uint CooldownTimer1PropertyId = 0x10001DCAu;
+    private const uint CooldownTimer2PropertyId = 0x10001DC6u;
+    private const uint CooldownTimer3PropertyId = 0x10001DC7u;
+    private const int MaxPrimerClassifyHops = 6;
+    private const int MaxPrimerClassifyNodes = 32;
+    private const int MaxCooldownTimerCacheEntries = 256;
+    private const double CooldownReadinessToleranceSeconds = 0.05;
 
     private static readonly uint[] AlchemistHydrationPropertyIds =
     {
@@ -91,6 +120,13 @@ internal sealed class Dh5TimerEngine : IDisposable
     private readonly object _gate = new();
     private readonly object _diskLock = new();
     private readonly object _logLock = new();
+    private readonly object _primerCacheLock = new();
+    private readonly Dictionary<uint, uint[]> _cooldownTimerCache = new();
+    private IReadOnlyDictionary<uint, double> _publishedTimerExpiries = new Dictionary<uint, double>();
+    private ICharacter? _cachedBuildData;
+    private ulong _cachedBuildDataCharId;
+    private IHotbarSlot[]? _cachedHotbarMap;
+    private bool _hotbarMapDirty = true;
     private readonly ConcurrentDictionary<string, double> _lastCategoryLog = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<EffectMessage> _events = new();
     private readonly Dictionary<int, (string Name, double RetryAt)> _names = new();
@@ -104,6 +140,10 @@ internal sealed class Dh5TimerEngine : IDisposable
     private int _hotkeyHeld;
     private double _nextScan;
     private ulong? _character;
+    private ulong _effectsSeededForCharId;
+    private int _emptySeedChecksRemaining = MaxEmptySeedChecks;
+    private bool _forceEffectRescan;
+    private Reaction _eventBaseStance = Reaction.Any;
     private bool _inTown;
     private int? _spCurrent;
     private int? _spMax;
@@ -144,12 +184,25 @@ internal sealed class Dh5TimerEngine : IDisposable
             null, null, null, false, 0);
 
         eventsProvider.OnEffectExpress.AddHandler(e => Enqueue(e.EffectId.HasValue
-            ? new(1, e.EffectId.Value, e.EffectDid, e.Duration, ReceivedAt: Now) : new(5)));
+            ? new(1, e.EffectId.Value, e.EffectDid, e.Duration, ReceivedAt: Now, ApplicationTimestamp: e.ApplicationTimestamp) : new(5)));
         eventsProvider.OnEffectSuppress.AddHandler(id => Enqueue(new(2, id)));
         eventsProvider.OnEffectUpdateDuration.AddHandler(e => Enqueue(new(3, e.EffectId,
             Duration: e.OriginalDuration, Remaining: e.RemainingSeconds, Paused: e.IsPaused, ReceivedAt: Now)));
         eventsProvider.OnLogin.AddHandler(_ => Enqueue(new(4)));
         eventsProvider.OnLogout.AddHandler(() => Enqueue(new(6)));
+
+        try
+        {
+            eventsProvider.OnHotbarChange?.AddHandler(_ =>
+            {
+                InvalidateHotbarCache();
+                return Task.CompletedTask;
+            });
+        }
+        catch (Exception e)
+        {
+            LogRateLimited("hotbar-event-register", e);
+        }
 
         try
         {
@@ -176,6 +229,28 @@ internal sealed class Dh5TimerEngine : IDisposable
     }
 
     internal void NoteFrameStep() => Interlocked.Increment(ref _frameSteps);
+
+    internal void RequestEffectRescan()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _forceEffectRescan = true;
+            _nextScan = 0;
+        }
+    }
+
+    // Handles negative ApplicationTimestamp elapsed offsets cleanly without ever subtracting GetServerTimestamp().
+    internal static double ComputeExpressRemaining(double duration, double? applicationTimestamp, double queueDelaySeconds)
+    {
+        double safeDuration = double.IsFinite(duration) && duration > 0.0 ? duration : 12.0;
+        double elapsed = double.IsFinite(queueDelaySeconds) && queueDelaySeconds > 0.0 ? queueDelaySeconds : 0.0;
+        if (applicationTimestamp.HasValue && double.IsFinite(applicationTimestamp.Value) && applicationTimestamp.Value < 0.0)
+        {
+            elapsed += -applicationTimestamp.Value;
+        }
+        return Math.Clamp(safeDuration - elapsed, 0.0, safeDuration);
+    }
 
     private Task Enqueue(EffectMessage message)
     {
@@ -205,7 +280,13 @@ internal sealed class Dh5TimerEngine : IDisposable
             if (hotkeyChanged) Interlocked.Exchange(ref _hotkeyHeld, 0);
             _state.SetTownState(_inTown, _settings.SuppressAlertsInTown);
             int rev = Interlocked.Increment(ref _settingsRevision);
-            if (mappingsChanged) { _state.Reset(_character.HasValue); _nextScan = 0; }
+            if (mappingsChanged)
+            {
+                _state.Reset(_character.HasValue);
+                _eventBaseStance = Reaction.Any;
+                _forceEffectRescan = true;
+                _nextScan = 0;
+            }
             TimerView view = _state.Read(Now);
             Reaction? predicted = ReactionMatcher.PredictNextSpikeReaction(view.BaseStance, _mostRecentPrimer);
             _predictedNextSpike = predicted;
@@ -309,18 +390,54 @@ internal sealed class Dh5TimerEngine : IDisposable
             return false;
         }
 
-        string primerPrefix = resolved.Primer != PrimerColor.None ? $"{resolved.Primer} " : "";
-
-        if (QuickRespikeResolver.HasValidHotbar(resolved.Bar, resolved.Slot))
+        // Proactive DH5 Cooldown Spec readiness check: avoid blindly invoking a cooling-down primer.
+        if (TryGetTargetCooldownRemaining(resolved.Bar, resolved.Slot, resolved.SpellDid, out double primaryRem))
         {
-            uint bar = (uint)(resolved.Bar - 1);
-            uint slot = (uint)(resolved.Slot - 1);
+            bool hasGenericFallback = resolved.Primer != PrimerColor.None &&
+                (QuickRespikeResolver.HasValidHotbar(s.QuickRespikeBar, s.QuickRespikeSlot) || s.QuickRespikeSpellDid > 0) &&
+                !IsSameTarget(resolved.Bar, resolved.Slot, resolved.SpellDid, s.QuickRespikeBar, s.QuickRespikeSlot, s.QuickRespikeSpellDid);
+
+            if (hasGenericFallback && !TryGetTargetCooldownRemaining(s.QuickRespikeBar, s.QuickRespikeSlot, s.QuickRespikeSpellDid, out _))
+            {
+                return InvokeResolvedTarget(
+                    s.QuickRespikeBar, s.QuickRespikeSlot, s.QuickRespikeSpellDid,
+                    snap.CharacterId,
+                    $"{resolved.Primer} on cooldown ({primaryRem.ToString("0.0", CultureInfo.InvariantCulture)}s); fallback ",
+                    out message);
+            }
+
+            string cdPrefix = resolved.Primer != PrimerColor.None ? $"{resolved.Primer} " : "";
+            message = $"{cdPrefix}Quick Re-Spike on cooldown ({primaryRem.ToString("0.0", CultureInfo.InvariantCulture)}s remaining).";
+            return false;
+        }
+
+        string primerPrefix = resolved.Primer != PrimerColor.None ? $"{resolved.Primer} " : "";
+        return InvokeResolvedTarget(resolved.Bar, resolved.Slot, resolved.SpellDid, snap.CharacterId, primerPrefix, out message);
+    }
+
+    private static bool IsSameTarget(int barA, int slotA, int didA, int barB, int slotB, int didB)
+    {
+        bool hotbarA = QuickRespikeResolver.HasValidHotbar(barA, slotA);
+        bool hotbarB = QuickRespikeResolver.HasValidHotbar(barB, slotB);
+        if (hotbarA && hotbarB)
+            return barA == barB && slotA == slotB;
+        if (!hotbarA && !hotbarB && didA > 0 && didB > 0)
+            return didA == didB;
+        return false;
+    }
+
+    private bool InvokeResolvedTarget(int bar1, int slot1, int spellDid, ulong? characterId, string labelPrefix, out string message)
+    {
+        if (QuickRespikeResolver.HasValidHotbar(bar1, slot1))
+        {
+            uint bar = (uint)(bar1 - 1);
+            uint slot = (uint)(slot1 - 1);
             try
             {
                 bool ok = _data.InvokeHotbar(bar, slot, null);
                 message = ok
-                    ? $"Queued {primerPrefix}Quick Re-Spike (Bar {resolved.Bar}, Slot {resolved.Slot})."
-                    : $"Game declined {primerPrefix}Quick Re-Spike (Bar {resolved.Bar}, Slot {resolved.Slot}).";
+                    ? $"Queued {labelPrefix}Quick Re-Spike (Bar {bar1}, Slot {slot1})."
+                    : $"Game declined {labelPrefix}Quick Re-Spike (Bar {bar1}, Slot {slot1}).";
                 return ok;
             }
             catch (Exception e)
@@ -331,13 +448,13 @@ internal sealed class Dh5TimerEngine : IDisposable
             }
         }
 
-        if (resolved.SpellDid > 0)
+        if (spellDid > 0)
         {
             try
             {
-                ulong selfId = snap.CharacterId ?? _data.GetCurrentCharacterId() ?? 0UL;
-                _data.InvokeAction((uint)resolved.SpellDid, selfId);
-                message = $"Queued {primerPrefix}Quick Re-Spike (Spell DID {resolved.SpellDid}).";
+                ulong selfId = characterId ?? _data.GetCurrentCharacterId() ?? 0UL;
+                _data.InvokeAction((uint)spellDid, selfId);
+                message = $"Queued {labelPrefix}Quick Re-Spike (Spell DID {spellDid}).";
                 return true;
             }
             catch (Exception e)
@@ -352,7 +469,298 @@ internal sealed class Dh5TimerEngine : IDisposable
         return false;
     }
 
-    internal PrimerScanResult ScanForPrimerSpells()
+    internal uint[] ResolveCooldownTimerPropertyIds(uint actionDid)
+    {
+        if (actionDid == 0u) return Array.Empty<uint>();
+        lock (_primerCacheLock)
+        {
+            if (_cooldownTimerCache.TryGetValue(actionDid, out uint[]? cached))
+                return cached;
+        }
+
+        uint[] resolved = ComputeCooldownTimerPropertyIds(actionDid);
+        lock (_primerCacheLock)
+        {
+            if (_cooldownTimerCache.Count >= MaxCooldownTimerCacheEntries)
+                _cooldownTimerCache.Clear();
+            _cooldownTimerCache[actionDid] = resolved;
+        }
+        return resolved;
+    }
+
+    private uint[] ComputeCooldownTimerPropertyIds(uint actionDid)
+    {
+        try
+        {
+            // Strict DH5 Cooldown Spec + live DDO .dat SLA precedence:
+            // 1. Item / Usable Action links: 0x10001AE9 -> its 0x100011CB, then 0x100011AF -> its 0x100011CB
+            // 2. Direct 0x100011CB Spell_Master -> Base actionDid (preserves active SLA Feat's own 0x10001DCA Timer1, e.g. 0x70032CDE -> 0x1000BEE9)
+            // 3. Enhancement / Feat wrapper chain: 0x10005CFD / 0x10005CFB / 0x10001801 / 0x10001809 Feat_BaseFeat (up to 4 hops, e.g. 0x70032CAE -> 0x70032CDE)
+            // 4. GrantedSpell / Spell_Array fallback: 0x1000354D / 0x100087D6 / 0x100011AD (+ each target's 0x100011CB Spell_Master) for shared Timer2/Timer3 or passive wrappers.
+            var candidates = new List<uint>(12);
+            var seen = new HashSet<uint>();
+            void AddCandidate(uint id)
+            {
+                if (id != 0u && seen.Add(id))
+                    candidates.Add(id);
+            }
+
+            IPropertyCollection? baseProps = SafeGetWeenieProperties(actionDid);
+            if (baseProps is not null)
+            {
+                uint? usableAction = ReadPropertyIdRef(baseProps, UsageUsableActionPropertyId);
+                if (usableAction is > 0u)
+                {
+                    AddCandidate(usableAction.Value);
+                    IPropertyCollection? uProps = SafeGetWeenieProperties(usableAction.Value);
+                    if (uProps is not null)
+                    {
+                        uint? uMaster = ReadPropertyIdRef(uProps, SpellMasterPropertyId);
+                        if (uMaster is > 0u) AddCandidate(uMaster.Value);
+                    }
+                }
+
+                uint? spellLink = ReadPropertyIdRef(baseProps, SpellPropertyId);
+                if (spellLink is > 0u)
+                {
+                    AddCandidate(spellLink.Value);
+                    IPropertyCollection? sProps = SafeGetWeenieProperties(spellLink.Value);
+                    if (sProps is not null)
+                    {
+                        uint? sMaster = ReadPropertyIdRef(sProps, SpellMasterPropertyId);
+                        if (sMaster is > 0u) AddCandidate(sMaster.Value);
+                    }
+                }
+
+                uint? directMaster = ReadPropertyIdRef(baseProps, SpellMasterPropertyId);
+                if (directMaster is > 0u) AddCandidate(directMaster.Value);
+
+                AddCandidate(actionDid);
+
+                // Walk Enhancement cell & Feat_BaseFeat chain BEFORE GrantedSpell so SLA Timer1 is never overwritten by the spellbook spell's Timer1.
+                var featChain = new List<(uint Did, IPropertyCollection Props)>(6) { (actionDid, baseProps) };
+                var featSeen = new HashSet<uint> { actionDid };
+                var featQueue = new Queue<(uint Did, IPropertyCollection Props, int Depth)>();
+                featQueue.Enqueue((actionDid, baseProps, 0));
+                var linkScratch = new List<uint>(8);
+
+                while (featQueue.Count > 0 && featChain.Count < 12)
+                {
+                    var (_, curProps, depth) = featQueue.Dequeue();
+                    if (depth >= 4) continue;
+                    foreach (uint linkPid in new[] { EnhancementCellFeatPropertyId, EnhancementCellFeatArrayPropertyId, FeatPropertyId, FeatBaseFeatPropertyId })
+                    {
+                        linkScratch.Clear();
+                        ExtractPropertyDids(curProps, linkPid, linkScratch, maxItems: 8);
+                        foreach (uint nextFeatDid in linkScratch)
+                        {
+                            if (nextFeatDid == 0u || !featSeen.Add(nextFeatDid)) continue;
+                            AddCandidate(nextFeatDid);
+                            IPropertyCollection? nfProps = SafeGetWeenieProperties(nextFeatDid);
+                            if (nfProps is not null)
+                            {
+                                featChain.Add((nextFeatDid, nfProps));
+                                featQueue.Enqueue((nextFeatDid, nfProps, depth + 1));
+                            }
+                        }
+                    }
+                }
+
+                // Append GrantedSpell / GrantedSpells_Array / Spell_Array (+ each target's Spell_Master) after the feat chain.
+                foreach (var (_, fProps) in featChain)
+                {
+                    foreach (uint gsPid in new[] { FeatGrantedSpellPropertyId, FeatGrantedSpellsArrayPropertyId, SpellArrayPropertyId })
+                    {
+                        linkScratch.Clear();
+                        ExtractPropertyDids(fProps, gsPid, linkScratch, maxItems: 8);
+                        foreach (uint gsDid in linkScratch)
+                        {
+                            if (gsDid == 0u) continue;
+                            AddCandidate(gsDid);
+                            IPropertyCollection? gProps = SafeGetWeenieProperties(gsDid);
+                            if (gProps is not null)
+                            {
+                                uint? gMaster = ReadPropertyIdRef(gProps, SpellMasterPropertyId);
+                                if (gMaster is > 0u) AddCandidate(gMaster.Value);
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                AddCandidate(actionDid);
+            }
+
+            uint? t1 = null;
+            uint? t2 = null;
+            uint? t3 = null;
+            foreach (uint candDid in candidates)
+            {
+                IPropertyCollection? props = candDid == actionDid ? baseProps : SafeGetWeenieProperties(candDid);
+                if (props is null) continue;
+                t1 ??= ReadPropertyIdRef(props, CooldownTimer1PropertyId);
+                t2 ??= ReadPropertyIdRef(props, CooldownTimer2PropertyId);
+                t3 ??= ReadPropertyIdRef(props, CooldownTimer3PropertyId);
+                if (t1.HasValue && t2.HasValue && t3.HasValue) break;
+            }
+
+            var timers = new List<uint>(3);
+            if (t1 is > 0u) timers.Add(t1.Value);
+            if (t2 is > 0u && !timers.Contains(t2.Value)) timers.Add(t2.Value);
+            if (t3 is > 0u && !timers.Contains(t3.Value)) timers.Add(t3.Value);
+            return timers.Count == 0 ? Array.Empty<uint>() : timers.ToArray();
+        }
+        catch (Exception ex)
+        {
+            LogRateLimited("cooldown-resolve", ex);
+            return Array.Empty<uint>();
+        }
+    }
+
+    private uint LookupTargetActionDid(int bar1, int slot1, int spellDid)
+    {
+        if (QuickRespikeResolver.HasValidHotbar(bar1, slot1))
+        {
+            IHotbarSlot[]? hotbars = GetCachedHotbarMap();
+            if (hotbars is not null)
+            {
+                uint targetBar = (uint)(bar1 - 1);
+                uint targetSlot = (uint)(slot1 - 1);
+                foreach (IHotbarSlot? slot in hotbars)
+                {
+                    if (slot is not null && slot.Bar == targetBar && slot.Slot == targetSlot && slot.ReferenceDid > 0 && slot.ShortcutType != 18)
+                        return slot.ReferenceDid;
+                }
+            }
+        }
+        return spellDid > 0 ? unchecked((uint)spellDid) : 0u;
+    }
+
+    private void InvalidateHotbarCache()
+    {
+        lock (_primerCacheLock)
+        {
+            _hotbarMapDirty = true;
+        }
+    }
+
+    private IHotbarSlot[]? GetCachedHotbarMap(bool forceRefresh = false)
+    {
+        lock (_primerCacheLock)
+        {
+            if (!forceRefresh && !_hotbarMapDirty && _cachedHotbarMap is not null)
+                return _cachedHotbarMap;
+        }
+        try
+        {
+            IHotbarSlot[]? fresh = _data.GetHotbarMap();
+            lock (_primerCacheLock)
+            {
+                _cachedHotbarMap = fresh;
+                _hotbarMapDirty = false;
+            }
+            return fresh;
+        }
+        catch (Exception ex)
+        {
+            LogRateLimited("hotbar-map", ex);
+            lock (_primerCacheLock) return _cachedHotbarMap;
+        }
+    }
+
+    private List<uint> CollectConfiguredCooldownTimerIds(Settings s)
+    {
+        var result = new List<uint>();
+        if (!s.QuickRespikeEnabled &&
+            s.CrimsoniteBar == 0 && s.CrimsoniteSpellDid == 0 &&
+            s.GildleafBar == 0 && s.GildleafSpellDid == 0 &&
+            s.CeruleiteBar == 0 && s.CeruleiteSpellDid == 0 &&
+            s.QuickRespikeBar == 0 && s.QuickRespikeSpellDid == 0)
+        {
+            return result;
+        }
+
+        var seen = new HashSet<uint>();
+        ReadOnlySpan<(int Bar, int Slot, int Did)> targets = stackalloc (int, int, int)[]
+        {
+            (s.CrimsoniteBar, s.CrimsoniteSlot, s.CrimsoniteSpellDid),
+            (s.GildleafBar, s.GildleafSlot, s.GildleafSpellDid),
+            (s.CeruleiteBar, s.CeruleiteSlot, s.CeruleiteSpellDid),
+            (s.QuickRespikeBar, s.QuickRespikeSlot, s.QuickRespikeSpellDid)
+        };
+
+        foreach (var (bar, slot, did) in targets)
+        {
+            uint actionDid = LookupTargetActionDid(bar, slot, did);
+            if (actionDid == 0u) continue;
+            foreach (uint timerPropId in ResolveCooldownTimerPropertyIds(actionDid))
+            {
+                if (timerPropId != 0u && seen.Add(timerPropId) && result.Count < 32)
+                    result.Add(timerPropId);
+            }
+        }
+        return result;
+    }
+
+    private bool TryGetTargetCooldownRemaining(int bar1, int slot1, int spellDid, out double remainingSeconds)
+    {
+        remainingSeconds = 0.0;
+        uint actionDid = LookupTargetActionDid(bar1, slot1, spellDid);
+        if (actionDid == 0u) return false;
+        uint[] timerPropIds = ResolveCooldownTimerPropertyIds(actionDid);
+        if (timerPropIds.Length == 0) return false;
+
+        IReadOnlyDictionary<uint, double> expiries = Volatile.Read(ref _publishedTimerExpiries);
+        if (expiries.Count == 0) return false;
+
+        double maxExpiry = 0.0;
+        foreach (uint propId in timerPropIds)
+        {
+            if (expiries.TryGetValue(propId, out double exp) && double.IsFinite(exp) && exp > maxExpiry)
+                maxExpiry = exp;
+        }
+        if (maxExpiry <= 0.0) return false;
+
+        double? serverTs = SafeGetServerTimestamp();
+        if (!serverTs.HasValue || !double.IsFinite(serverTs.Value) || serverTs.Value <= 0.0)
+            return false;
+
+        double rem = maxExpiry - serverTs.Value;
+        if (rem > CooldownReadinessToleranceSeconds)
+        {
+            remainingSeconds = rem;
+            return true;
+        }
+        return false;
+    }
+
+    private double? SafeGetServerTimestamp()
+    {
+        try { return _data.GetServerTimestamp(); }
+        catch (Exception ex) { LogRateLimited("server-timestamp", ex); return null; }
+    }
+
+    internal PrimerScanResult ScanForPrimerSpells() =>
+        ScanForPrimerSpellsCore(Volatile.Read(ref _cachedBuildData));
+
+    internal async Task<PrimerScanResult> ScanForPrimerSpellsAsync()
+    {
+        ICharacter? buildData = Volatile.Read(ref _cachedBuildData);
+        ulong? charId = Snapshot().CharacterId ?? _data.GetCurrentCharacterId();
+        if (charId is > 0UL && (buildData is null || _cachedBuildDataCharId != charId.Value))
+        {
+            buildData = await SafeGetCharacterBuildDataAsync(charId.Value).ConfigureAwait(false);
+            if (buildData is not null)
+            {
+                Volatile.Write(ref _cachedBuildData, buildData);
+                _cachedBuildDataCharId = charId.Value;
+            }
+        }
+        return ScanForPrimerSpellsCore(buildData);
+    }
+
+    private PrimerScanResult ScanForPrimerSpellsCore(ICharacter? buildData)
     {
         DetectedPrimerSlot? crimsonite = null;
         DetectedPrimerSlot? gildleaf = null;
@@ -360,36 +768,44 @@ internal sealed class Dh5TimerEngine : IDisposable
         int hotbarScanned = 0;
         int spellbookScanned = 0;
 
+        bool AllFound() => crimsonite is not null && gildleaf is not null && ceruleite is not null;
+
+        void TryRecord(PrimerColor color, int bar1, int slot1, int did, string spellName, string source)
+        {
+            if (did <= 0) return;
+            switch (color)
+            {
+                case PrimerColor.Crimsonite when crimsonite is null:
+                    crimsonite = new(color, bar1, slot1, did, spellName, source);
+                    break;
+                case PrimerColor.Gildleaf when gildleaf is null:
+                    gildleaf = new(color, bar1, slot1, did, spellName, source);
+                    break;
+                case PrimerColor.Ceruleite when ceruleite is null:
+                    ceruleite = new(color, bar1, slot1, did, spellName, source);
+                    break;
+            }
+        }
+
+        // 1. Hotbars: allow ItemIid != 0 shortcuts (ShortcutType != 18 && ReferenceDid > 0), prioritizing non-item spells first.
         try
         {
-            IHotbarSlot[]? hotbars = _data.GetHotbarMap();
+            IHotbarSlot[]? hotbars = GetCachedHotbarMap(forceRefresh: true);
             if (hotbars is not null)
             {
                 foreach (IHotbarSlot slot in hotbars
-                    .Where(h => h is not null && h.ReferenceDid > 0 && h.ItemIid == 0 && h.ShortcutType != 18 && h.Bar < 20 && h.Slot < 10)
-                    .OrderBy(h => h.Bar)
+                    .Where(h => h is not null && h.ReferenceDid > 0 && h.ShortcutType != 18 && h.Bar < 20 && h.Slot < 10)
+                    .OrderBy(h => h.ItemIid != 0 ? 1 : 0)
+                    .ThenBy(h => h.Bar)
                     .ThenBy(h => h.Slot))
                 {
                     ++hotbarScanned;
-                    PrimerColor color = ClassifyPrimerWeenie(slot.ReferenceDid, out string spellName);
-                    if (color == PrimerColor.None) continue;
-                    int bar1 = (int)slot.Bar + 1;
-                    int slot1 = (int)slot.Slot + 1;
-                    int did = unchecked((int)slot.ReferenceDid);
-                    if (did <= 0) continue;
-
-                    switch (color)
-                    {
-                        case PrimerColor.Crimsonite when crimsonite is null:
-                            crimsonite = new(color, bar1, slot1, did, spellName, "hotbar");
-                            break;
-                        case PrimerColor.Gildleaf when gildleaf is null:
-                            gildleaf = new(color, bar1, slot1, did, spellName, "hotbar");
-                            break;
-                        case PrimerColor.Ceruleite when ceruleite is null:
-                            ceruleite = new(color, bar1, slot1, did, spellName, "hotbar");
-                            break;
-                    }
+                    PrimerColor color = ClassifyPrimerWeenie(slot.ReferenceDid, out string spellName, out _, out _, out _, out bool matchedByFlags);
+                    // Inventory item shortcuts (ItemIid != 0) must carry a real Spell_Modifier2Flags Alchemist bit on their linked spell/action
+                    // so non-Alchemist consumables ("Goldskin Potion", "Vial of Pure Water", "Vial of Perfume") never hijack primer slots.
+                    if (color == PrimerColor.None || (slot.ItemIid != 0 && !matchedByFlags)) continue;
+                    TryRecord(color, (int)slot.Bar + 1, (int)slot.Slot + 1, unchecked((int)slot.ReferenceDid), spellName, "hotbar");
+                    if (AllFound()) break;
                 }
             }
         }
@@ -398,7 +814,8 @@ internal sealed class Dh5TimerEngine : IDisposable
             LogRateLimited("primer-scan-hotbar", ex);
         }
 
-        if (crimsonite is null || gildleaf is null || ceruleite is null)
+        // 2. Spellbooks (when available; may be empty if DH attached mid-session).
+        if (!AllFound())
         {
             try
             {
@@ -416,27 +833,12 @@ internal sealed class Dh5TimerEngine : IDisposable
                             int did = unchecked((int)rawDid);
                             if (did <= 0) continue;
                             ++spellbookScanned;
-                            PrimerColor color = ClassifyPrimerWeenie(rawDid, out string spellName);
+                            PrimerColor color = ClassifyPrimerWeenie(rawDid, out string spellName, out _, out _);
                             if (color == PrimerColor.None) continue;
-
-                            switch (color)
-                            {
-                                case PrimerColor.Crimsonite when crimsonite is null:
-                                    crimsonite = new(color, 0, 0, did, spellName, "spellbook");
-                                    break;
-                                case PrimerColor.Gildleaf when gildleaf is null:
-                                    gildleaf = new(color, 0, 0, did, spellName, "spellbook");
-                                    break;
-                                case PrimerColor.Ceruleite when ceruleite is null:
-                                    ceruleite = new(color, 0, 0, did, spellName, "spellbook");
-                                    break;
-                            }
-
-                            if (crimsonite is not null && gildleaf is not null && ceruleite is not null)
-                                break;
+                            TryRecord(color, 0, 0, did, spellName, "spellbook");
+                            if (AllFound()) break;
                         }
-                        if (crimsonite is not null && gildleaf is not null && ceruleite is not null)
-                            break;
+                        if (AllFound()) break;
                     }
                 }
             }
@@ -446,40 +848,245 @@ internal sealed class Dh5TimerEngine : IDisposable
             }
         }
 
+        // 3. Enhancements & Epic Destiny trees (preserving outer active SLA Feat DID when IsActive == true).
+        if (!AllFound())
+        {
+            ScanEnhancementTrees(_data.Enhancements, "enhancement", ref spellbookScanned, TryRecord, AllFound);
+        }
+        if (!AllFound())
+        {
+            ScanEnhancementTrees(_data.DestinyTrees, "destiny", ref spellbookScanned, TryRecord, AllFound);
+        }
+
+        // 4. Character build data fallback (ICharacter.Properties: spells + granted/advancement feats).
+        if (!AllFound() && buildData?.Properties is { } buildProps)
+        {
+            try
+            {
+                var buildSpells = new List<uint>();
+                var buildFeats = new List<uint>();
+                CollectBuildDataDids(buildProps, buildSpells, buildFeats, depth: 0);
+
+                foreach (uint rawDid in buildSpells)
+                {
+                    if (AllFound()) break;
+                    if (rawDid == 0u) continue;
+                    int did = unchecked((int)rawDid);
+                    if (did <= 0) continue;
+                    ++spellbookScanned;
+                    PrimerColor color = ClassifyPrimerWeenie(rawDid, out string spellName, out _, out _);
+                    if (color == PrimerColor.None) continue;
+                    TryRecord(color, 0, 0, did, spellName, "build");
+                }
+
+                foreach (uint rawDid in buildFeats)
+                {
+                    if (AllFound()) break;
+                    if (rawDid == 0u) continue;
+                    ++spellbookScanned;
+                    PrimerColor color = ClassifyPrimerWeenie(rawDid, out string spellName, out uint activeSlaDid, out bool isActiveSla, out bool explicitInactive);
+                    if (color == PrimerColor.None || explicitInactive) continue;
+                    uint castDid = isActiveSla && activeSlaDid != 0u ? activeSlaDid : rawDid;
+                    TryRecord(color, 0, 0, unchecked((int)castDid), spellName, "build-feat");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogRateLimited("primer-scan-build", ex);
+            }
+        }
+
         return new PrimerScanResult(crimsonite, gildleaf, ceruleite, hotbarScanned, spellbookScanned);
     }
 
-    private PrimerColor ClassifyPrimerWeenie(uint did, out string spellName)
+    private void ScanEnhancementTrees(
+        IReadOnlyList<IEnhancementTree>? trees,
+        string source,
+        ref int scannedCount,
+        Action<PrimerColor, int, int, int, string, string> tryRecord,
+        Func<bool> allFound)
     {
-        spellName = "";
+        if (trees is null) return;
         try
         {
-            uint curDid = did;
-            HashSet<uint>? visited = null;
-            for (int hop = 0; hop <= 3 && curDid != 0; hop++)
+            foreach (IEnhancementTree? tree in trees)
             {
-                IPropertyCollection? props = _data.GetWeenieProperties(curDid);
-                if (props is null) break;
+                if (tree?.SelectedEnhancements is null) continue;
+                foreach (uint enhDid in tree.SelectedEnhancements)
+                {
+                    if (allFound()) return;
+                    if (enhDid == 0u) continue;
+                    ++scannedCount;
+                    PrimerColor color = ClassifyPrimerWeenie(enhDid, out string spellName, out uint activeSlaDid, out bool isActiveSla, out bool explicitInactive);
+                    if (color == PrimerColor.None || explicitInactive) continue;
+                    // Preserve outer active SLA Feat DID when IsActive == true so InvokeAction casts the SLA cleanly.
+                    uint castDid = isActiveSla && activeSlaDid != 0u ? activeSlaDid : enhDid;
+                    tryRecord(color, 0, 0, unchecked((int)castDid), spellName, source);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogRateLimited("primer-scan-" + source, ex);
+        }
+    }
+
+    private static void CollectBuildDataDids(IPropertyCollection root, List<uint> spellDids, List<uint> featDids, int depth)
+    {
+        if (depth > 5 || (spellDids.Count + featDids.Count) >= 256) return;
+
+        static void CollectFromProp(IProperty? p, List<uint> spellOut, List<uint> featOut, int currentDepth)
+        {
+            if (p is null || currentDepth > 5 || (spellOut.Count + featOut.Count) >= 256) return;
+            uint pid = p.PropertyId;
+
+            if (pid is AdvancementSpellPropertyId or AdvancementGrsSpellTrainedPropertyId or StartingSpellPreparedEntryPropertyId)
+            {
+                uint? val = ReadPropertyScalarDid(p);
+                if (val is > 0u && !spellOut.Contains(val.Value)) spellOut.Add(val.Value);
+                return;
+            }
+            if (pid is GrantedFeatPropertyId or AdvancementFeatPropertyId or AdvancementGrsFeatTrainedPropertyId)
+            {
+                uint? val = ReadPropertyScalarDid(p);
+                if (val is > 0u && !featOut.Contains(val.Value)) featOut.Add(val.Value);
+                return;
+            }
+            if (p is IArrayProperty arr && arr.Properties is not null)
+            {
+                bool isSpellArray = pid == AdvancementSpellArrayPropertyId;
+                foreach (IProperty? item in arr.Properties)
+                {
+                    if (item is null) continue;
+                    if (isSpellArray)
+                    {
+                        uint? val = ReadPropertyScalarDid(item);
+                        if (val is > 0u && !spellOut.Contains(val.Value)) spellOut.Add(val.Value);
+                    }
+                    CollectFromProp(item, spellOut, featOut, currentDepth + 1);
+                }
+            }
+        }
+
+        // Check direct typed lookups on root collection first (handles mocks or sparse accessors)
+        foreach (uint spPid in new[] { AdvancementSpellPropertyId, AdvancementGrsSpellTrainedPropertyId, StartingSpellPreparedEntryPropertyId, AdvancementSpellArrayPropertyId })
+        {
+            ExtractPropertyDids(root, spPid, spellDids, maxItems: 64);
+        }
+        foreach (uint ftPid in new[] { GrantedFeatPropertyId, AdvancementFeatPropertyId, AdvancementGrsFeatTrainedPropertyId })
+        {
+            ExtractPropertyDids(root, ftPid, featDids, maxItems: 64);
+        }
+
+        if (root.Properties is not null)
+        {
+            foreach (IProperty? p in root.Properties)
+                CollectFromProp(p, spellDids, featDids, depth);
+        }
+    }
+
+    private PrimerColor ClassifyPrimerWeenie(uint did, out string spellName, out uint activeSlaFeatDid, out bool isActiveSla) =>
+        ClassifyPrimerWeenie(did, out spellName, out activeSlaFeatDid, out isActiveSla, out _, out _);
+
+    private PrimerColor ClassifyPrimerWeenie(
+        uint did,
+        out string spellName,
+        out uint activeSlaFeatDid,
+        out bool isActiveSla,
+        out bool explicitInactive) =>
+        ClassifyPrimerWeenie(did, out spellName, out activeSlaFeatDid, out isActiveSla, out explicitInactive, out _);
+
+    private PrimerColor ClassifyPrimerWeenie(
+        uint did,
+        out string spellName,
+        out uint activeSlaFeatDid,
+        out bool isActiveSla,
+        out bool explicitInactive,
+        out bool matchedByFlags)
+    {
+        spellName = "";
+        activeSlaFeatDid = 0u;
+        isActiveSla = false;
+        explicitInactive = false;
+        matchedByFlags = false;
+        try
+        {
+            var queue = new Queue<(uint Did, int Depth, bool CanBeOuterSla)>();
+            var visited = new HashSet<uint> { did };
+            queue.Enqueue((did, 0, true));
+
+            PrimerColor? nameFallbackColor = null;
+            int nodesVisited = 0;
+
+            while (queue.Count > 0 && nodesVisited < MaxPrimerClassifyNodes)
+            {
+                var (curDid, depth, canBeOuterSla) = queue.Dequeue();
+                if (curDid == 0u) continue;
+                IPropertyCollection? props = SafeGetWeenieProperties(curDid);
+                if (props is null) continue;
+                ++nodesVisited;
 
                 string hopName = ExtractWeenieName(curDid, props);
                 if (string.IsNullOrWhiteSpace(spellName) && !string.IsNullOrWhiteSpace(hopName))
                     spellName = hopName;
 
+                if (canBeOuterSla)
+                {
+                    bool? activeFlag = TryReadWeenieIsActive(props);
+                    if (activeFlag == true && activeSlaFeatDid == 0u)
+                    {
+                        activeSlaFeatDid = curDid;
+                        isActiveSla = true;
+                        explicitInactive = false;
+                    }
+                    else if (activeFlag == false && activeSlaFeatDid == 0u && curDid == did)
+                    {
+                        explicitInactive = true;
+                    }
+                }
+
                 PrimerColor fromFlags = ClassifyPrimerFromModifier2Flags(props);
-                if (fromFlags != PrimerColor.None) return fromFlags;
+                if (fromFlags != PrimerColor.None)
+                {
+                    matchedByFlags = true;
+                    return fromFlags;
+                }
 
-                PrimerColor fromName = ReactionMatcher.ClassifyPrimerSpellName(hopName);
-                if (fromName != PrimerColor.None) return fromName;
+                if (!nameFallbackColor.HasValue)
+                {
+                    PrimerColor fromName = ReactionMatcher.ClassifyPrimerSpellName(hopName);
+                    if (fromName != PrimerColor.None)
+                        nameFallbackColor = fromName;
+                }
 
-                uint nextDid = ReadWeenieLinkDid(props, SpellMasterPropertyId)
-                    ?? ReadWeenieLinkDid(props, UsageUsableActionPropertyId)
-                    ?? 0u;
-                if (nextDid == 0u || nextDid == curDid) break;
-                visited ??= new HashSet<uint> { did };
-                if (!visited.Add(nextDid)) break;
-                curDid = nextDid;
+                if (depth >= MaxPrimerClassifyHops) continue;
+
+                // Enqueue linked weenies across all live DDO .dat chains (vials/bottles, SLAs, enhancements, feats, spells)
+                var nextIds = new List<uint>(8);
+                void EnqueueLinks(uint propId, bool childCanBeOuterSla)
+                {
+                    nextIds.Clear();
+                    ExtractPropertyDids(props, propId, nextIds, maxItems: 16);
+                    foreach (uint childDid in nextIds)
+                    {
+                        if (childDid != 0u && visited.Add(childDid))
+                            queue.Enqueue((childDid, depth + 1, childCanBeOuterSla));
+                    }
+                }
+
+                EnqueueLinks(UsageUsableActionPropertyId, false);
+                EnqueueLinks(SpellPropertyId, false);
+                EnqueueLinks(EnhancementCellFeatPropertyId, true);
+                EnqueueLinks(EnhancementCellFeatArrayPropertyId, true);
+                EnqueueLinks(FeatPropertyId, true);
+                EnqueueLinks(FeatBaseFeatPropertyId, canBeOuterSla);
+                EnqueueLinks(FeatGrantedSpellPropertyId, false);
+                EnqueueLinks(FeatGrantedSpellsArrayPropertyId, false);
+                EnqueueLinks(SpellMasterPropertyId, false);
+                EnqueueLinks(SpellArrayPropertyId, false);
             }
-            return PrimerColor.None;
+
+            return nameFallbackColor ?? PrimerColor.None;
         }
         catch (Exception ex)
         {
@@ -488,27 +1095,146 @@ internal sealed class Dh5TimerEngine : IDisposable
         }
     }
 
-    private static uint? ReadWeenieLinkDid(IPropertyCollection props, uint propertyId)
+    private IPropertyCollection? SafeGetWeenieProperties(uint did)
     {
-        uint? direct = props.GetUInt32PropertyValue(propertyId);
-        if (direct is > 0) return direct.Value;
+        try { return _data.GetWeenieProperties(did); }
+        catch (Exception ex) { LogRateLimited("weenie-props", ex); return null; }
+    }
+
+    private static bool? TryReadWeenieIsActive(IPropertyCollection props)
+    {
+        static bool? ReadFlag(IProperty? p)
+        {
+            if (p is null) return null;
+            if (p.Value is bool b) return b;
+            if (p is IByteProperty bp) return bp.ByteValue != 0;
+            if (p is IInt32Property i32 && i32.Int32Value.HasValue) return i32.Int32Value.Value != 0;
+            if (p is IUInt32Property u32 && u32.UInt32Value.HasValue) return u32.UInt32Value.Value != 0;
+            if (p.Value is byte bv) return bv != 0;
+            if (p.Value is int iv) return iv != 0;
+            if (p.Value is uint uv) return uv != 0;
+            return p.RawUInt32 != 0;
+        }
+
+        foreach (uint pid in new[] { ActionIsActivePropertyId, FeatActivePropertyId })
+        {
+            byte? b = props.GetBytePropertyValue(pid);
+            if (b.HasValue) return b.Value != 0;
+            int? i = props.GetInt32PropertyValue(pid);
+            if (i.HasValue) return i.Value != 0;
+            IProperty? p = props.GetProperty(pid);
+            if (p is not null) return ReadFlag(p);
+        }
+
+        if (props.Properties is not null)
+        {
+            foreach (IProperty? p in props.Properties)
+            {
+                if (p is null) continue;
+                if (p.PropertyId is ActionIsActivePropertyId or FeatActivePropertyId ||
+                    string.Equals(p.PropertyName, "IsActive", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(p.PropertyName, "Action_Action_m_bIsActive", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(p.PropertyName, "Feat_Active", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ReadFlag(p);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static uint? ReadPropertyScalarDid(IProperty raw)
+    {
+        if (raw is IUInt32Property u && u.UInt32Value is > 0u) return u.UInt32Value.Value;
+        if (raw is IInt32Property i && i.Int32Value is > 0) return unchecked((uint)i.Int32Value.Value);
+        if (raw.Value is uint uv && uv > 0u) return uv;
+        if (raw.Value is int iv && iv > 0) return unchecked((uint)iv);
+        if (raw.RawUInt32 > 0u) return raw.RawUInt32;
+        return null;
+    }
+
+    internal static uint? ReadPropertyIdRef(IPropertyCollection props, uint propertyId)
+    {
+        IProperty? raw = props.GetProperty(propertyId);
+        if (raw is not null)
+        {
+            uint? fromRaw = ReadPropertyScalarDid(raw);
+            if (fromRaw is > 0u) return fromRaw.Value;
+        }
+
+        try
+        {
+            IUInt32Property? typed = props.GetProperty<IUInt32Property>(propertyId);
+            if (typed?.UInt32Value is > 0u) return typed.UInt32Value.Value;
+        }
+        catch (Exception)
+        {
+            // Some VoK.Sdk implementations throw InvalidCastException when property type differs.
+        }
 
         IUInt32Property? propIdProp = props.GetPropertyIdProperty(propertyId);
-        if (propIdProp?.UInt32Value is > 0) return propIdProp.UInt32Value.Value;
+        if (propIdProp?.UInt32Value is > 0u) return propIdProp.UInt32Value.Value;
+
+        uint? direct = props.GetUInt32PropertyValue(propertyId);
+        if (direct is > 0u) return direct.Value;
 
         int? i32 = props.GetInt32PropertyValue(propertyId);
         if (i32 is > 0) return unchecked((uint)i32.Value);
 
-        IProperty? raw = props.GetProperty(propertyId);
-        if (raw is not null)
-        {
-            if (raw is IUInt32Property u && u.UInt32Value is > 0) return u.UInt32Value.Value;
-            if (raw is IInt32Property i && i.Int32Value is > 0) return unchecked((uint)i.Int32Value.Value);
-            if (raw.Value is uint uv && uv > 0) return uv;
-            if (raw.Value is int iv && iv > 0) return unchecked((uint)iv);
-            if (raw.RawUInt32 > 0) return raw.RawUInt32;
-        }
         return null;
+    }
+
+    private static void ExtractPropertyDids(IPropertyCollection props, uint propertyId, List<uint> dest, int maxItems)
+    {
+        void AddIfNew(uint val)
+        {
+            if (val != 0u && dest.Count < maxItems && !dest.Contains(val))
+                dest.Add(val);
+        }
+
+        uint? scalar = ReadPropertyIdRef(props, propertyId);
+        if (scalar is > 0u) AddIfNew(scalar.Value);
+
+        try
+        {
+            IArrayProperty? arr = props.GetArrayProperty(propertyId);
+            if (arr?.Properties is not null)
+            {
+                foreach (IProperty? item in arr.Properties)
+                {
+                    if (item is null || dest.Count >= maxItems) break;
+                    uint? v = ReadPropertyScalarDid(item);
+                    if (v is > 0u) AddIfNew(v.Value);
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Non-array property or unmocked GetArrayProperty.
+        }
+
+        if (props.Properties is not null)
+        {
+            foreach (IProperty? p in props.Properties)
+            {
+                if (p is null || dest.Count >= maxItems) break;
+                if (p.PropertyId != propertyId) continue;
+                if (p is IArrayProperty arrProp && arrProp.Properties is not null)
+                {
+                    foreach (IProperty? item in arrProp.Properties)
+                    {
+                        if (item is null || dest.Count >= maxItems) break;
+                        uint? v = ReadPropertyScalarDid(item);
+                        if (v is > 0u) AddIfNew(v.Value);
+                    }
+                }
+                else
+                {
+                    uint? v = ReadPropertyScalarDid(p);
+                    if (v is > 0u) AddIfNew(v.Value);
+                }
+            }
+        }
     }
 
     private static PrimerColor ClassifyPrimerFromModifier2Flags(IPropertyCollection props)
@@ -780,6 +1506,7 @@ internal sealed class Dh5TimerEngine : IDisposable
             string? characterName = null;
             string? serverName = null;
             IActiveEffect[]? activeEntries = null;
+            Dictionary<uint, double>? hydratedTimerExpiries = null;
             Exception? scanError = null;
 
             if (shouldScan)
@@ -799,8 +1526,14 @@ internal sealed class Dh5TimerEngine : IDisposable
                         string? fetchedName = null;
                         if (me is not null && !me.IsDeleted)
                         {
-                            // Wave 2: hydrate all 8 DDO Alchemist properties (and character name concurrently if blank).
-                            Task<bool> hydrateTask = SafeUpdatePropertiesAsync(me, AlchemistHydrationPropertyIds);
+                            // Wave 2: hydrate all 8 DDO Alchemist properties + configured primer cooldown timers (and character name concurrently if blank).
+                            Settings settingsForHydration = ReadSettingsSnapshot();
+                            List<uint> timerPropIds = CollectConfiguredCooldownTimerIds(settingsForHydration);
+                            uint[] hydrationIds = timerPropIds.Count == 0
+                                ? AlchemistHydrationPropertyIds
+                                : AlchemistHydrationPropertyIds.Concat(timerPropIds).ToArray();
+
+                            Task<bool> hydrateTask = SafeUpdatePropertiesAsync(me, hydrationIds);
                             bool hydratedOk;
                             if (string.IsNullOrWhiteSpace(me.Name))
                             {
@@ -837,6 +1570,21 @@ internal sealed class Dh5TimerEngine : IDisposable
 
                                 int? mostRecentRaw = ReadEntityIntProperty(me, combined, AlchemistPropertyIds.CharacterMostRecentSpellColorPropertyId);
                                 mostRecentPrimer = ReactionMatcher.PrimerColorFromPropertyValue(mostRecentRaw);
+
+                                if (timerPropIds.Count > 0)
+                                {
+                                    hydratedTimerExpiries = new Dictionary<uint, double>(timerPropIds.Count);
+                                    foreach (uint timerPropId in timerPropIds)
+                                    {
+                                        double? exp = ReadEntityDoubleProperty(me, combined, timerPropId);
+                                        if (exp.HasValue && double.IsFinite(exp.Value) && exp.Value > 0.0)
+                                            hydratedTimerExpiries[timerPropId] = exp.Value;
+                                    }
+                                }
+                                else
+                                {
+                                    hydratedTimerExpiries = new Dictionary<uint, double>();
+                                }
                             }
                         }
                         else
@@ -844,10 +1592,30 @@ internal sealed class Dh5TimerEngine : IDisposable
                             characterName = await SafeGetCurrentCharacterNameAsync().ConfigureAwait(false);
                         }
 
+                        // One-shot character build data cache per character attach for mid-session primer scanning.
+                        if (_cachedBuildDataCharId != character.Value)
+                        {
+                            ICharacter? buildData = await SafeGetCharacterBuildDataAsync(character.Value).ConfigureAwait(false);
+                            Volatile.Write(ref _cachedBuildData, buildData);
+                            _cachedBuildDataCharId = character.Value;
+                        }
+
                         serverName = SafeGetServerName();
-                        var active = _data.GetActiveEffects();
-                        if (active is null) throw new InvalidOperationException("Active effects not available");
-                        activeEntries = active.Values.ToArray();
+                        bool shouldFetchActiveEffects;
+                        lock (_gate)
+                        {
+                            bool charChanged = _character != character;
+                            bool needsSeed = charChanged ||
+                                _effectsSeededForCharId != character.Value ||
+                                _emptySeedChecksRemaining > 0;
+                            shouldFetchActiveEffects = needsSeed || _forceEffectRescan;
+                        }
+                        if (shouldFetchActiveEffects)
+                        {
+                            var active = _data.GetActiveEffects();
+                            if (active is null) throw new InvalidOperationException("Active effects not available");
+                            activeEntries = active.Values.ToArray();
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -921,6 +1689,14 @@ internal sealed class Dh5TimerEngine : IDisposable
                         effectsDirty = true;
                         _names.Clear();
                         _character = null;
+                        _effectsSeededForCharId = 0;
+                        _emptySeedChecksRemaining = MaxEmptySeedChecks;
+                        _forceEffectRescan = false;
+                        _eventBaseStance = Reaction.Any;
+                        _cachedBuildDataCharId = 0UL;
+                        Volatile.Write(ref _cachedBuildData, null);
+                        Volatile.Write(ref _publishedTimerExpiries, new Dictionary<uint, double>());
+                        lock (_primerCacheLock) { _cooldownTimerCache.Clear(); _cachedHotbarMap = null; _hotbarMapDirty = true; }
                         _inTown = false;
                         _spCurrent = null;
                         _spMax = null;
@@ -933,7 +1709,7 @@ internal sealed class Dh5TimerEngine : IDisposable
                         _nextScan = e.Kind == 4 ? now + .25 : (string.IsNullOrEmpty(_activeCharacterKey) ? now + 1 : 0);
                         continue;
                     }
-                    if (e.Kind == 5) { _nextScan = 0; continue; }
+                    if (e.Kind == 5) { _forceEffectRescan = true; _nextScan = 0; continue; }
                     if (e.Kind == 2) { _state.Remove(e.Id); continue; }
                     if (e.Kind == 3)
                     {
@@ -944,12 +1720,18 @@ internal sealed class Dh5TimerEngine : IDisposable
                     string name = NameFor(e.Did, now);
                     Remember(e.Did, name, e.Duration, now);
                     effectsDirty = true;
+                    if (_effectsSeededForCharId != 0)
+                        _emptySeedChecksRemaining = 0;
                     if (ReactionMatcher.MatchBaseStance(name, e.Duration) is { } baseStance)
-                        _state.SetBaseStance(baseStance);
+                    {
+                        _eventBaseStance = baseStance;
+                        _state.SetBaseStance(_engineStance != Reaction.Any ? _engineStance : baseStance);
+                    }
                     var reaction = Match(e.Did, name, e.Duration);
                     if (reaction is null) continue;
                     double duration = e.Duration is > 0 and <= 120 ? e.Duration.Value : 12;
-                    _state.Apply(e.Id, e.Did, reaction.Value, Math.Max(0, duration - (now - e.ReceivedAt)),
+                    double expressRemaining = ComputeExpressRemaining(duration, e.ApplicationTimestamp, now - e.ReceivedAt);
+                    _state.Apply(e.Id, e.Did, reaction.Value, expressRemaining,
                         duration, false, e.Duration is null or <= 0, now, refresh: true);
                 }
 
@@ -958,6 +1740,7 @@ internal sealed class Dh5TimerEngine : IDisposable
                     _nextScan = now + 1;
                     if (scanError is not null)
                     {
+                        _forceEffectRescan = true;
                         if (effectsDirty) PublishEffectsLocked();
                         var errView = new TimerView(TimerMode.Error, Reaction.Any, null, 12, false,
                             _snapshot.View.Alarm, "Effect data unavailable • retrying");
@@ -967,7 +1750,10 @@ internal sealed class Dh5TimerEngine : IDisposable
                     }
 
                     ReconcileScan(now, character, inTown, spCurrent, spMax, alchemistLevel, engineStance, mostRecentPrimer, characterName, activeEntries);
-                    effectsDirty = true;
+                    if (character.HasValue && character.Value != 0 && hydratedTimerExpiries is not null)
+                        Volatile.Write(ref _publishedTimerExpiries, hydratedTimerExpiries);
+                    if (activeEntries is not null)
+                        effectsDirty = true;
                 }
 
                 if (effectsDirty) PublishEffectsLocked();
@@ -1030,6 +1816,54 @@ internal sealed class Dh5TimerEngine : IDisposable
     {
         try { return await _data.GetCurrentCharacterNameAsync().ConfigureAwait(false); }
         catch (Exception ex) { LogRateLimited("get-character-name", ex); return null; }
+    }
+
+    private async Task<ICharacter?> SafeGetCharacterBuildDataAsync(ulong characterId)
+    {
+        try { return await _data.GetCharacterBuildDataAsync(characterId).ConfigureAwait(false); }
+        catch (Exception ex) { LogRateLimited("get-character-build", ex); return null; }
+    }
+
+    private double? ReadEntityDoubleProperty(IEntity entity, IPropertyCollection? combined, uint propertyId)
+    {
+        IProperty? prop = null;
+        try { prop = entity.GetProperty(propertyId); }
+        catch (Exception ex) { LogRateLimited("entity-prop-double", ex); }
+        prop ??= combined?.GetProperty(propertyId);
+
+        if (prop is not null)
+        {
+            if (prop is IDoubleProperty dp && dp.DoubleValue.HasValue && double.IsFinite(dp.DoubleValue.Value))
+                return dp.DoubleValue.Value;
+            if (prop is IFloatProperty fp && fp.FloatValue.HasValue && float.IsFinite(fp.FloatValue.Value))
+                return fp.FloatValue.Value;
+            if (prop is IInt32Property i32 && i32.Int32Value.HasValue)
+                return i32.Int32Value.Value;
+            if (prop is IUInt32Property u32 && u32.UInt32Value.HasValue)
+                return u32.UInt32Value.Value;
+            if (prop is IInt64Property i64 && i64.Int64Value.HasValue)
+                return i64.Int64Value.Value;
+            if (prop.Value is double dv && double.IsFinite(dv)) return dv;
+            if (prop.Value is float fv && float.IsFinite(fv)) return fv;
+            if (prop.Value is int iv) return iv;
+            if (prop.Value is uint uv) return uv;
+            if (prop.Value is long lv) return lv;
+        }
+
+        if (combined is not null)
+        {
+            double? dVal = combined.GetDoublePropertyValue(propertyId);
+            if (dVal.HasValue && double.IsFinite(dVal.Value)) return dVal.Value;
+            float? fVal = combined.GetFloatPropertyValue(propertyId);
+            if (fVal.HasValue && float.IsFinite(fVal.Value)) return fVal.Value;
+            int? i32Val = combined.GetInt32PropertyValue(propertyId);
+            if (i32Val.HasValue) return i32Val.Value;
+            uint? u32Val = combined.GetUInt32PropertyValue(propertyId);
+            if (u32Val.HasValue) return u32Val.Value;
+            long? i64Val = combined.GetInt64PropertyValue(propertyId);
+            if (i64Val.HasValue) return i64Val.Value;
+        }
+        return null;
     }
 
     private string? SafeGetServerName()
@@ -1095,7 +1929,13 @@ internal sealed class Dh5TimerEngine : IDisposable
             Volatile.Write(ref _activeCharacterKey, charKey);
             _state.SetTownState(_inTown, _settings.SuppressAlertsInTown);
             int rev = Interlocked.Increment(ref _settingsRevision);
-            if (mappingsChanged) { _state.Reset(_character.HasValue); _nextScan = 0; }
+            if (mappingsChanged)
+            {
+                _state.Reset(_character.HasValue);
+                _eventBaseStance = Reaction.Any;
+                _forceEffectRescan = true;
+                _nextScan = 0;
+            }
             Volatile.Write(ref _snapshot, _snapshot with { SettingsRevision = rev });
         }
     }
@@ -1182,6 +2022,17 @@ internal sealed class Dh5TimerEngine : IDisposable
             _effects.Clear();
             _names.Clear();
             _character = character;
+            _effectsSeededForCharId = 0;
+            _emptySeedChecksRemaining = MaxEmptySeedChecks;
+            _forceEffectRescan = false;
+            _eventBaseStance = Reaction.Any;
+            Volatile.Write(ref _publishedTimerExpiries, new Dictionary<uint, double>());
+            lock (_primerCacheLock) { _cooldownTimerCache.Clear(); _cachedHotbarMap = null; _hotbarMapDirty = true; }
+            if (!character.HasValue || character == 0)
+            {
+                _cachedBuildDataCharId = 0UL;
+                Volatile.Write(ref _cachedBuildData, null);
+            }
             _inTown = false;
             _spCurrent = null;
             _spMax = null;
@@ -1206,42 +2057,52 @@ internal sealed class Dh5TimerEngine : IDisposable
         if (!string.IsNullOrWhiteSpace(characterName)) _characterName = characterName;
         _state.SetTownState(_inTown, _settings.SuppressAlertsInTown);
 
-        if (entries is null) return;
-        var ids = new HashSet<int>();
-        Reaction? detectedBaseStance = null;
-        foreach (var effect in entries)
+        if (entries is not null)
         {
-            ids.Add(effect.EffectId);
-            string name = NameFor(effect.EffectDid, now);
-            double? dur = effect.Duration.HasValue ? (double)effect.Duration.Value : null;
-            Remember(effect.EffectDid, name, dur, now);
-            if (ReactionMatcher.MatchBaseStance(name, dur) is { } stance)
-                detectedBaseStance = stance;
-            bool pausedChanged = false;
-            if (_state.Contains(effect.EffectId))
-            {
-                pausedChanged = _state.IsPaused(effect.EffectId) != effect.IsPaused;
-                if (!pausedChanged) continue;
-            }
-            var reaction = Match(effect.EffectDid, name, dur);
-            if (reaction is null) continue;
+            _effectsSeededForCharId = character.Value;
+            _forceEffectRescan = false;
+            if (entries.Length > 0)
+                _emptySeedChecksRemaining = 0;
+            else if (_emptySeedChecksRemaining > 0)
+                _emptySeedChecksRemaining--;
 
-            double? remaining = CalculateRemaining(effect);
-            if (effect.IsPaused) remaining = null;
-            _state.Apply(effect.EffectId, effect.EffectDid, reaction.Value, remaining,
-                dur is > 0 ? dur.Value : 12, effect.IsPaused, false, now, refresh: pausedChanged);
+            var ids = new HashSet<int>();
+            Reaction? detectedBaseStance = null;
+            foreach (var effect in entries)
+            {
+                ids.Add(effect.EffectId);
+                string name = NameFor(effect.EffectDid, now);
+                double? dur = effect.Duration.HasValue ? (double)effect.Duration.Value : null;
+                Remember(effect.EffectDid, name, dur, now);
+                if (ReactionMatcher.MatchBaseStance(name, dur) is { } stance)
+                    detectedBaseStance = stance;
+                bool pausedChanged = false;
+                if (_state.Contains(effect.EffectId))
+                {
+                    pausedChanged = _state.IsPaused(effect.EffectId) != effect.IsPaused;
+                    if (!pausedChanged) continue;
+                }
+                var reaction = Match(effect.EffectDid, name, dur);
+                if (reaction is null) continue;
+
+                double? remaining = CalculateRemaining(effect);
+                if (effect.IsPaused) remaining = null;
+                _state.Apply(effect.EffectId, effect.EffectDid, reaction.Value, remaining,
+                    dur is > 0 ? dur.Value : 12, effect.IsPaused, false, now, refresh: pausedChanged);
+            }
+
+            _eventBaseStance = detectedBaseStance ?? Reaction.Any;
+            _state.Retain(ids);
+            foreach (var did in _effects.Where(x => now - x.Value.LastSeen > 60).Select(x => x.Key).ToArray())
+                _effects.Remove(did);
         }
 
-        // Prefer authoritative non-Any DDO engine stance over string-matched base stance.
+        // Prefer authoritative non-Any DDO engine stance over event/seed base stance (updated every 1s even with 0 GetActiveEffects polling).
         Reaction effectiveStance = engineStance != Reaction.Any
             ? engineStance
-            : (detectedBaseStance ?? Reaction.Any);
+            : _eventBaseStance;
         _state.SetBaseStance(effectiveStance);
         _predictedNextSpike = ReactionMatcher.PredictNextSpikeReaction(effectiveStance, mostRecentPrimer);
-
-        _state.Retain(ids);
-        foreach (var did in _effects.Where(x => now - x.Value.LastSeen > 60).Select(x => x.Key).ToArray())
-            _effects.Remove(did);
     }
 
     private void PublishEffectsLocked()
@@ -1273,8 +2134,12 @@ internal sealed class Dh5TimerEngine : IDisposable
     private Reaction? Match(int did, string name, double? duration) =>
         _settings.EffectMappings.TryGetValue(did, out var mapped) ? mapped : ReactionMatcher.Match(name, duration);
 
-    private void Remember(int did, string name, double? duration, double now) =>
+    private void Remember(int did, string name, double? duration, double now)
+    {
+        if (_effects.Count >= MaxEffectsCacheEntries && !_effects.ContainsKey(did))
+            _effects.Clear();
         _effects[did] = new(did, name, duration, now);
+    }
 
     private string ResolveStringInfoText(IStringInfoProperty sip, uint did, IPropertyCollection props)
     {
@@ -1292,11 +2157,31 @@ internal sealed class Dh5TimerEngine : IDisposable
     {
         if (props is null) return "";
 
-        IStringInfoProperty? actionNameProp = props.GetStringInfoProperty(ActionNamePropertyId);
-        if (actionNameProp is not null)
+        foreach (uint namePid in new[] { ActionNamePropertyId, NamePropertyId, NameQualifiedPropertyId, EffectNamePropertyId })
         {
-            string actionName = ResolveStringInfoText(actionNameProp, did, props);
-            if (!string.IsNullOrWhiteSpace(actionName)) return actionName;
+            IStringInfoProperty? sip = props.GetStringInfoProperty(namePid);
+            if (sip is not null)
+            {
+                string resolved = ResolveStringInfoText(sip, did, props);
+                if (!string.IsNullOrWhiteSpace(resolved)) return resolved;
+            }
+            IStringProperty? sp = props.GetStringProperty(namePid);
+            if (sp is not null && !string.IsNullOrWhiteSpace(sp.StringValue))
+                return sp.StringValue;
+            IProperty? raw = props.GetProperty(namePid);
+            if (raw is IStringInfoProperty rawSip)
+            {
+                string resolved = ResolveStringInfoText(rawSip, did, props);
+                if (!string.IsNullOrWhiteSpace(resolved)) return resolved;
+            }
+            else if (raw is IStringProperty rawSp && !string.IsNullOrWhiteSpace(rawSp.StringValue))
+            {
+                return rawSp.StringValue;
+            }
+            else if (raw?.Value is string sv && !string.IsNullOrWhiteSpace(sv))
+            {
+                return sv;
+            }
         }
 
         IReadOnlyList<IProperty>? list = props.Properties;
@@ -1304,7 +2189,7 @@ internal sealed class Dh5TimerEngine : IDisposable
         foreach (var p in list)
         {
             if (p is null) continue;
-            bool isNameProp = p.PropertyId == ActionNamePropertyId ||
+            bool isNameProp = p.PropertyId is ActionNamePropertyId or NamePropertyId or NameQualifiedPropertyId or EffectNamePropertyId ||
                 (p.PropertyName ?? "").Contains("Name", StringComparison.OrdinalIgnoreCase);
             if (!isNameProp) continue;
 
@@ -1313,6 +2198,8 @@ internal sealed class Dh5TimerEngine : IDisposable
                 result = ResolveStringInfoText(sip, did, props);
             else if (p is IStringProperty sp)
                 result = sp.StringValue ?? "";
+            else if (p.Value is string sv)
+                result = sv;
             if (!string.IsNullOrWhiteSpace(result)) return result;
         }
         return "";
@@ -1394,6 +2281,10 @@ internal sealed class Dh5TimerEngine : IDisposable
             _saveTimer.Dispose();
             while (_events.TryDequeue(out _)) { }
             _effects.Clear();
+            _effectsSeededForCharId = 0;
+            _emptySeedChecksRemaining = 0;
+            _forceEffectRescan = false;
+            _eventBaseStance = Reaction.Any;
             PublishEffectsLocked();
             _state.Reset(false);
             Volatile.Write(ref _snapshot, _snapshot with { View = _state.Read(Now) });

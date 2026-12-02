@@ -12,6 +12,7 @@
     <Compile Include="../src/Settings.cs" Link="Settings.cs" />
     <Compile Include="../src/ReactionMatcher.cs" Link="ReactionMatcher.cs" />
     <Compile Include="../src/HudPresentation.cs" Link="HudPresentation.cs" />
+    <Compile Include="../src/DynamicTextFit.cs" Link="DynamicTextFit.cs" />
     <Compile Include="../src/UiTheme.cs" Link="UiTheme.cs" />
   </ItemGroup>
 </Project>
